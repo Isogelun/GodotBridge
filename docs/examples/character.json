@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "classes": [
+    {
+      "type_key": "game.Character",
+      "language": "csharp",
+      "source": "res://scripts/Character.cs",
+      "base": "godot.Node",
+      "properties": [
+        {
+          "name": "health",
+          "native_name": "Health",
+          "type": "int32",
+          "default": 100,
+          "exported": true,
+          "writable": true
+        }
+      ],
+      "methods": [
+        {
+          "name": "receive_hit",
+          "native_name": "ReceiveHit",
+          "dispatch": "direct",
+          "params": [{ "name": "damage", "type": "int32" }],
+          "returns": "void"
+        },
+        {
+          "name": "take_damage",
+          "native_name": "TakeDamage",
+          "dispatch": "virtual",
+          "params": [{ "name": "damage", "type": "int32" }],
+          "returns": "void"
+        }
+      ]
+    },
+    {
+      "type_key": "game.Knight",
+      "language": "lua",
+      "source": "res://scripts/Knight.lua",
+      "base": "game.Character",
+      "properties": [
+        {
+          "name": "armor",
+          "native_name": "armor",
+          "type": "int32",
+          "default": 10,
+          "exported": true,
+          "writable": true
+        }
+      ],
+      "methods": [
+        {
+          "name": "take_damage",
+          "native_name": "take_damage",
+          "dispatch": "override",
+          "params": [{ "name": "damage", "type": "int32" }],
+          "returns": "void"
+        }
+      ]
+    }
+  ]
+}
