@@ -1,0 +1,10 @@
+; GodotBridge Core 的 GDExtension 入口。
+
+[configuration]
+entry_symbol = "gdextension_entry"
+compatibility_minimum = "4.8"
+reloadable = false
+
+[libraries]
+windows.debug.x86_64 = "res://addons/godot_bridge/bin/windows-x86_64/gb_core.dll"
+windows.release.x86_64 = "res://addons/godot_bridge/bin/windows-x86_64/gb_core.dll"

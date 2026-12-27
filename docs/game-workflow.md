@@ -90,7 +90,7 @@ gbridge build
 ```toml
 [project]
 name = "MyGame"
-godot_version = "4.6"
+godot_version = "4.8"
 script_roots = ["res://scripts"]
 
 [languages.csharp]

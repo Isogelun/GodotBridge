@@ -4,8 +4,8 @@
 
 目标是在 Steam 下载的标准版 Godot 中，像挂载 GDScript 一样把 C#、Lua、C++ 或 TypeScript 脚本挂到节点上。开发者继续用熟悉的 IDE、编译器和包管理器。同一项目中的脚本可以互调，参与继承的语言还可以覆盖父类方法。
 
-> **当前状态 · 设计草案 v0.1**  
-> 仓库目前只包含设计文档和示例数据。尚无可安装插件、可编译的 SDK 或已通过的运行时测试。文中的接口名、目录和命令约定均供原型开发使用。
+> **当前状态 · Lua 示例已可用**
+> 仓库包含可编译的 SDK、Core GDExtension、Lua 语言插件和 `examples/lua` 示例。Godot 4.8 下的运行时、Inspector 保存、脚本模板和编辑器创建脚本流程已通过集成验收。
 
 **按需求阅读**　[了解选型与取舍](docs/design-decisions.md) · [查找源码目录与分工](docs/project-structure.md) · [查看游戏项目示例](docs/game-workflow.md) · [接入新语言](docs/adapter-guide.md) · [验证实现](docs/delivery.md)
 
@@ -65,7 +65,7 @@ flowchart TB
 
 ## 目录结构
 
-以下为框架仓库的目标布局。项目当前只建立了文档和示例数据，源码目录随功能逐步加入。
+以下为框架仓库的目标布局。当前已实现 C SDK、Core、Lua 适配器、示例与自动化测试。其他语言和跨语言继承仍在规划中。参见 [Windows 构建、部署与已知限制](docs/windows-setup-handoff.md#4-复查现有-lua-适配器)。
 
 ```text
 GodotBridge/
@@ -94,7 +94,7 @@ GodotBridge/
 2. **按需安装语言插件**。Core 与原生插件通过版本化 C ABI 通信，提供 C++ 封装。C++ 脚本和第三方语言插件都通过这套边界接入。
 3. **复用 Godot 的对象模型**。一个节点挂一个脚本，由 Core 维护其逻辑身份。运行时以 Variant 语义交换数据，构建期用类型元数据描述继承、属性和方法。
 4. **保留语言习惯**。普通调用尽量留在本语言内，Godot API 由绑定生成器提供。跨语言调用和虚方法覆盖由 Core 协调。优先支持外部 IDE。
-5. **先验证高风险行为**。在 Windows x64、标准版 Godot 4.6.x 上验证。记录实际引擎补丁版本和对应的 godot-cpp 提交。其他平台和引擎版本逐一验证后再声明支持。
+5. **以 Godot 4.8 为最低目标版本**。首轮按 [Lua 任务单](docs/windows-setup-handoff.md) 在 Windows x64、Steam 标准版 Godot 4.8 上验证。低于 4.8 的版本不保证兼容。后续版本按实测结果列出支持范围，记录完整引擎版本和对应的 godot-cpp 提交。
 
 ## 语言路线
 

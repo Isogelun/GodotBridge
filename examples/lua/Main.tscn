@@ -1,0 +1,20 @@
+[gd_scene load_steps=4 format=3]
+
+[ext_resource type="Script" path="res://Main.gd" id="1_main"]
+[ext_resource type="BridgeLuaScript" path="res://scripts/Character.lua" id="2_character"]
+[ext_resource type="BridgeLuaScript" path="res://scripts/Counter.lua" id="3_counter"]
+
+[node name="Main" type="Node"]
+script = ExtResource("1_main")
+
+[node name="CharacterA" type="Node" parent="."]
+script = ExtResource("2_character")
+
+[node name="CharacterB" type="Node" parent="."]
+script = ExtResource("2_character")
+
+[node name="CounterA" type="Node" parent="."]
+script = ExtResource("3_counter")
+
+[node name="CounterB" type="Node" parent="."]
+script = ExtResource("3_counter")

@@ -1,0 +1,4 @@
+/build/
+.godot/
+/examples/lua/addons/godot_bridge/bin/
+/examples/lua/addons/godot_bridge/languages/*/bin/

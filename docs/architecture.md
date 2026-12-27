@@ -66,7 +66,7 @@ flowchart TB
 | C++ | Bridge C++ | `BridgeCppScript` | `cpp` |
 | TypeScript | Bridge TypeScript | `BridgeTypeScript` | `ts` |
 
-Godot 4.6 的 [ScriptServer 注册逻辑](https://github.com/godotengine/godot/blob/4.6-stable/core/object/script_language.cpp) 会逐一检查 `get_name()`、`get_extension()` 和 `get_type()`。任一项重复就拒绝注册。[该版本的语言上限](https://github.com/godotengine/godot/blob/4.6-stable/core/object/script_language.h) 是 16，包含已经注册的语言。启动时应检查实际返回值。
+以 Godot 4.8 为最低目标版本，Core 的 `.gdextension` 配置声明 `compatibility_minimum = "4.8"`。注册前检查 `get_name()`、`get_extension()` 和 `get_type()` 是否与已有语言冲突。调用 `Engine.register_script_language()` 后检查实际返回值，避免依赖旧版引擎的语言数量上限。
 
 - 若官方 C# 或 Gode 等插件已占用扩展名，报告冲突双方，跳过冲突语言并保留其他可用语言。对额外识别的扩展名也做冲突检查。
 - 仅把项目约定目录中符合脚本入口规则的文件视为可挂载脚本。排除 `.d.ts`、依赖、生成目录和普通 C++ 工具源码。验证编辑器扫描和导出时的识别结果一致。
@@ -255,5 +255,5 @@ flowchart TB
 
 ## 6. 设计依据
 
-- [Godot 4.6 ScriptLanguageExtension](https://docs.godotengine.org/en/4.6/classes/class_scriptlanguageextension.html)、[ScriptExtension](https://docs.godotengine.org/en/4.6/classes/class_scriptextension.html)、[GDExtension 接口定义](https://github.com/godotengine/godot/blob/4.6-stable/core/extension/gdextension_interface.json)
+- [Godot 4.8 ScriptLanguageExtension](https://docs.godotengine.org/en/4.8/classes/class_scriptlanguageextension.html)、[ScriptExtension](https://docs.godotengine.org/en/4.8/classes/class_scriptextension.html)。实际类和方法签名以[目标引擎导出的 API](windows-setup-handoff.md#3-验证安装) 为准。
 - Gode 的[语言注册](https://github.com/godothub/gode/blob/4379fb6b4fba4795c35d1e677b525c2bda320e96/src/register_runtime_types.cpp)与[脚本方法查找](https://github.com/godothub/gode/blob/4379fb6b4fba4795c35d1e677b525c2bda320e96/src/script/script_instance.cpp#L38-L65)可供参考。其 JS 原型链查找属于语言插件内部，Core 不依赖 V8 或 N-API。
