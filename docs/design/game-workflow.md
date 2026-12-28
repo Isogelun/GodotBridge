@@ -1,8 +1,12 @@
 # 游戏项目与开发工作流
 
-[首页](../README.md) · [框架目录](project-structure.md) · [技术选型](design-decisions.md) · [语言适配](adapter-guide.md)
+[文档中心](../README.md) · [新语言实操教程](../adapter-guide.md)
 
-目标读者是在 Steam 标准版 Godot 中制作游戏的开发者，以及负责编辑器、CLI 和外部 IDE 的贡献者。下面用 `MyGame` 说明最终希望达到的体验。**本页是产品与工具接口草案。当前没有可安装的 GodotBridge 插件、NuGet 包或可执行的 `gbridge` 命令。**
+> **目标设计**　保留多语言规划和接口提案。当前可调用入口见 [ABI 0.4](../adapters/abi.md)，已落地的测试见[验收指南](../delivery.md)。
+
+[首页](../../README.md) · [框架目录](project-structure.md) · [技术选型](decisions.md) · [语言适配](language-model.md)
+
+目标读者是在 Steam 标准版 Godot 中制作游戏的开发者，以及负责编辑器、CLI 和外部 IDE 的贡献者。当前可按 [Lua 快速使用指南](../guides/lua-quick-start.md)运行示例。下面用 `MyGame` 说明多语言目标体验。**本页的 NuGet 包、`gbridge` 命令和 TOML 配置仍是设计草案。**
 
 ## 游戏目录
 
@@ -119,7 +123,7 @@ runtime = "bun"
 tsconfig = "tsconfig.json"
 ```
 
-`toolchain` 选择转译、构建和包管理工具，`runtime` 选择游戏进程中的执行后端。如果请求了 `runtime = "bun"` 而该平台未通过 [B1](delivery.md#b1)，检查阶段应报告具体原因，不能默默换成另一个 JS 引擎。
+`toolchain` 选择转译、构建和包管理工具，`runtime` 选择游戏进程中的执行后端。如果请求了 `runtime = "bun"` 而该平台未通过 [B1](roadmap.md#b1)，检查阶段应报告具体原因，不能默默换成另一个 JS 引擎。
 
 ## 从脚本到场景
 
@@ -133,7 +137,7 @@ Main                  Node · Main.gd
 
 `Character.cs` 使用生成的 `Godot.Node` 和 `Export`。使用常见的 .NET SDK 项目，目标框架为 `net10.0`。构建工具需要把生成的绑定和托管桥接程序集显式加入项目。编辑器无需使用 Godot .NET 版，开发机仍需匹配的 .NET SDK。
 
-[适配指南中的 C# 和 Lua 目标源码](adapter-guide.md#示例的预期源码) 与 [character.json](examples/character.json) 使用相同的公开名和路径。`Main.gd` 从 Godot 一侧发起调用。
+[适配指南中的 C# 和 Lua 目标源码](language-model.md#示例的预期源码) 与 [character.json](examples/character.json) 使用相同的公开名和路径。`Main.gd` 从 Godot 一侧发起调用。
 
 ```gdscript
 extends Node
@@ -145,7 +149,7 @@ func _ready() -> void:
     print($KnightB.get("health"))   # 预期 100
 ```
 
-检查运行轨迹时，先确认两个 Knight 的 ObjectID 不同，再确认 KnightA 的 C# 和 Lua 表示指向同一个 owner。详细断言见 [X1](delivery.md#x1)。
+检查运行轨迹时，先确认两个 Knight 的 ObjectID 不同，再确认 KnightA 的 C# 和 Lua 表示指向同一个 owner。详细断言见 [X1](roadmap.md#x1)。
 
 ### 增加 C++ 移动脚本
 

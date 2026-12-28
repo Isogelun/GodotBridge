@@ -1,10 +1,14 @@
 # GodotBridge 任务单 · 在标准版 Godot 中完成 Lua 单语言适配
 
+[文档中心](../README.md) · [当前构建指南](../guides/build.md)
+
+> **历史任务单**　仅用于追溯第一阶段的环境、原生导入问题和当时的要求。以下绝对路径、阶段目标和汇报格式不适用于新的接入任务。
+
 请在 Windows x64 的 `D:\MineCode\GodotBridge` 中直接实现、构建并测试。**本轮交付一个能在本机 Steam 标准版 Godot 4.8 中打开的 Lua 示例项目。** 开发者能把同一个 `.lua` 脚本直接挂到两个 Node 上，在 Inspector 编辑属性、保存场景，运行时通过 GDScript 调用 Lua 方法，停止时安全释放实例。
 
 本轮只做 Lua 和它需要的通用 Core、SDK、测试。C++20 仍用于编写 Core 和原生适配器。推迟 .NET SDK、CoreCLR、C#、C++ 游戏脚本、TypeScript、Bun 宿主、跨语言继承和全量绑定生成。Lua 验收结束后回报，其他语言另开任务。
 
-先读 [架构第 2、3 节](architecture.md#2-godot-如何识别多种语言)、[适配指南](adapter-guide.md) 和 [A1–A6](delivery.md#basic)。以工作区现有代码为起点，包括尚未加入 Git 的文件。保留他人改动，不清理已有构建目录，不提交或推送。若在另一份检出中缺少下述源码，先确认拿到了完整工作区。
+先读 [架构第 2、3 节](../design/architecture.md#2-godot-如何识别多种语言)、[适配指南](../adapter-guide.md) 和 [A1–A6](../design/roadmap.md#basic)。以工作区现有代码为起点，包括尚未加入 Git 的文件。保留他人改动，不清理已有构建目录，不提交或推送。若在另一份检出中缺少下述源码，先确认拿到了完整工作区。
 
 ## 1. 先检查已有安装
 

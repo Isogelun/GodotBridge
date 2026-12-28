@@ -15,6 +15,7 @@ const char *kExcludedPrefixes[] = {
     "res://.godot/",
     "res://.godotbridge/",
     "res://addons/",
+    "res://script_templates/",
     "res://node_modules/",
     "res://thirdparty/",
     "res://third_party/",
@@ -35,7 +36,7 @@ godot::PackedStringArray script_roots()
         }
     }
     if (roots.is_empty()) {
-        roots.append("res://scripts");
+        roots.append("res://");
     }
     return roots;
 }

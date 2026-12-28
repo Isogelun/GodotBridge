@@ -17,7 +17,7 @@ extern "C" {
 
 /* 主版本不符时拒绝加载；次版本只在结构尾部追加字段。 */
 #define GB_ABI_MAJOR 0
-#define GB_ABI_MINOR 2
+#define GB_ABI_MINOR 4
 
 #if defined(_WIN32)
 #  define GB_PLUGIN_EXPORT __declspec(dllexport)
@@ -70,7 +70,12 @@ typedef enum GB_ValueType {
     GB_TYPE_FLOAT,
     GB_TYPE_STRING,
     GB_TYPE_OBJECT,
-    GB_TYPE_VOID
+    GB_TYPE_VOID,
+    GB_TYPE_VECTOR2,
+    GB_TYPE_METHOD,
+    GB_TYPE_VARIANT, /* owned engine result, borrowed argument. Release via GB_ENGINE_RELEASE */
+    GB_TYPE_INSTANCE, /* script instance resolved to its live owner */
+    GB_TYPE_CLASS, GB_TYPE_UTILITY, GB_TYPE_ENUM
 } GB_ValueType;
 
 /*
@@ -83,6 +88,8 @@ typedef union GB_ValueData {
     double float_value;
     GB_Str string;
     GB_OwnerHandle object;
+    uint64_t handle;
+    struct { double x, y; } vector2; /* fits the existing GB_Str union slot */
 } GB_ValueData;
 
 typedef struct GB_Value {
@@ -101,6 +108,22 @@ typedef struct GB_Diagnostic {
     GB_Str message;
 } GB_Diagnostic;
 
+/* ABI 0.3. Select exactly one target: live instance, named singleton or builtin value.
+ * GLOBAL resolves an enum constant or probes a singleton by name.
+ * Result strings are borrowed until the next engine call on this runtime. */
+typedef enum GB_EngineOp { GB_ENGINE_GET, GB_ENGINE_SET, GB_ENGINE_CALL, GB_ENGINE_GLOBAL,
+    GB_ENGINE_CONSTRUCT, GB_ENGINE_INDEX, GB_ENGINE_ASSIGN, GB_ENGINE_OPERATOR,
+    GB_ENGINE_RELEASE, GB_ENGINE_STRINGIFY, GB_ENGINE_UTILITY, GB_ENGINE_CLONE } GB_EngineOp;
+typedef struct GB_EngineRequest {
+    GB_EngineOp op;
+    GB_InstanceHandle instance;
+    GB_Str singleton;
+    const GB_Value *builtin;
+    GB_Str name;
+    uint32_t argc;
+    const GB_Value *args;
+} GB_EngineRequest;
+
 /* 宿主服务表。Core 提供上下文指针，插件在回调中原样传回。 */
 typedef struct GB_HostApi {
     uint32_t abi_major;
@@ -111,7 +134,7 @@ typedef struct GB_HostApi {
     GB_OwnerHandle (*resolve_owner)(void *host_context, GB_InstanceHandle instance);
     /* 报告可定位的错误，不中断当前调用。 */
     void (*report_error)(void *host_context, const GB_Diagnostic *diagnostic);
-    /* 后续次版本在尾部追加：call_godot、invoke_virtual、invoke_super、retain_value、release_value。 */
+    GB_Status (*engine_access)(void *host_context, const GB_EngineRequest *request, GB_Value *out);
 } GB_HostApi;
 
 /* 加载模块所需的全部输入。source 为脚本文本，source_path 只用于定位诊断。 */

@@ -1,8 +1,14 @@
 # GodotBridge 架构与运行模型
 
-[文档首页](../README.md) · [适配指南](adapter-guide.md) · [验收用例](delivery.md)
+[文档中心](../README.md) · [新语言实操教程](../adapter-guide.md)
+
+> **目标设计**　保留多语言规划和接口提案。当前可调用入口见 [ABI 0.4](../adapters/abi.md)，已落地的测试见[验收指南](../delivery.md)。
+
+[文档首页](../../README.md) · [适配指南](language-model.md) · [验收用例](roadmap.md)
 
 本页约定 Core、语言插件和构建工具各自负责什么。接口细节可以在原型阶段调整。对象身份、调用语义和所有权的变更需要同步修改验收用例。
+
+> **本页展示多语言目标设计。** 对照[当前 Lua 架构与调用流程](../reference/lua-runtime.md#运行架构)阅读。ABI 0.4 使用每个运行时独立的实例表和按名称调用，原生基类固定为 Node。下文的方法槽、跨语言继承、热重载和构建清单属于后续设计。
 
 ## 1. 模块边界
 
@@ -125,13 +131,13 @@ stateDiagram-v2
 
 同语言的普通调用保留原生路径。Godot 方法优先通过生成绑定访问，签名和布局匹配后才能启用 `ptrcall`。跨语言方法与需要反向覆盖的虚方法进入 Core。
 
-缓存失效、帧调度与测试方法见[调用性能与帧调度](design-decisions.md#调用性能与帧调度)。基类内部的虚方法调用也可能跨语言，不能只根据调用点的语言选择快速路径。
+缓存失效、帧调度与测试方法见[调用性能与帧调度](decisions.md#调用性能与帧调度)。基类内部的虚方法调用也可能跨语言，不能只根据调用点的语言选择快速路径。
 
 ### 跨语言继承
 
 设 `game.Knight` 由 Lua 实现，继承 C# 的 `game.Character`。外部调用的是 C# 基类的普通方法 `ReceiveHit`，它内部再调用虚方法 `TakeDamage`。
 
-下图并列展示 [X1 用例](delivery.md#x1) 的类型关系和一个节点的运行时对象。两个语言对象都属于同一个脚本实例，只有 C# 层保存生命值。
+下图并列展示 [X1 用例](roadmap.md#x1) 的类型关系和一个节点的运行时对象。两个语言对象都属于同一个脚本实例，只有 C# 层保存生命值。
 
 ```mermaid
 flowchart LR
@@ -255,5 +261,5 @@ flowchart TB
 
 ## 6. 设计依据
 
-- [Godot 4.8 ScriptLanguageExtension](https://docs.godotengine.org/en/4.8/classes/class_scriptlanguageextension.html)、[ScriptExtension](https://docs.godotengine.org/en/4.8/classes/class_scriptextension.html)。实际类和方法签名以[目标引擎导出的 API](windows-setup-handoff.md#3-验证安装) 为准。
+- [Godot 4.8 ScriptLanguageExtension](https://docs.godotengine.org/en/4.8/classes/class_scriptlanguageextension.html)、[ScriptExtension](https://docs.godotengine.org/en/4.8/classes/class_scriptextension.html)。实际类和方法签名以[目标引擎导出的 API](../archive/windows-lua-handoff.md#3-验证安装) 为准。
 - Gode 的[语言注册](https://github.com/godothub/gode/blob/4379fb6b4fba4795c35d1e677b525c2bda320e96/src/register_runtime_types.cpp)与[脚本方法查找](https://github.com/godothub/gode/blob/4379fb6b4fba4795c35d1e677b525c2bda320e96/src/script/script_instance.cpp#L38-L65)可供参考。其 JS 原型链查找属于语言插件内部，Core 不依赖 V8 或 N-API。

@@ -32,6 +32,15 @@ func _test() -> void:
 	if args.has("create"):
 		await _create_scripts()
 		return
+	if args.has("attached"):
+		var child := EditorInterface.get_edited_scene_root().get_node("LuaChild")
+		var saved: Script = child.get_script()
+		if saved is BridgeLuaScript and saved.resource_path == "res://new_script.lua" \
+				and saved.get_script_method_list().any(func(method): return method.name == &"_ready"):
+			print("ATTACH_REOPEN_PASS")
+		else:
+			push_error("Lua script missing after reopening scene")
+		return
 	var scene := EditorInterface.get_edited_scene_root()
 	var a := scene.get_node("CharacterA")
 	var b := scene.get_node("CharacterB")
@@ -161,7 +170,8 @@ func _check_created(path: String, expected: String, script_class: String, method
 	if text != expected:
 		push_error("unexpected content in %s:\n%s" % [path, text])
 		return false
-	var script: Script = load(path)
+	# 新建对话框持有的缓存资源会掩盖磁盘加载失败。
+	var script: Script = ResourceLoader.load(path, "Script", ResourceLoader.CACHE_MODE_IGNORE)
 	if script == null or not script is BridgeLuaScript:
 		push_error("created script does not load as a Bridge script: %s -> %s" % [path, script])
 		return false
@@ -171,7 +181,7 @@ func _check_created(path: String, expected: String, script_class: String, method
 		push_error("methods of %s are %s, expected %s" % [path, names, methods])
 		return false
 	# 编辑器中挂载脚本时创建占位实例，不运行游戏逻辑。
-	var node := Node.new()
+	var node := Node2D.new()
 	node.set_script(script)
 	var attached: bool = node.get_script() == script
 	node.free()
@@ -207,4 +217,14 @@ func _create_scripts() -> void:
 		var checked: bool = created and _check_created(each[0], expected, script_class, each[4])
 		failed = failed or not checked
 	if not failed:
+		var scene := EditorInterface.get_edited_scene_root()
+		# 无界面编辑器保存带 CanvasItem 的场景时会尝试读取空的缩略图纹理。
+		var child := Node.new()
+		child.name = "LuaChild"
+		scene.add_child(child)
+		child.owner = scene
+		child.set_script(load("res://new_script.lua"))
+		if child.get_script() == null or EditorInterface.save_scene() != OK:
+			push_error("Could not save an attached Lua script")
+			return
 		print("CREATE_PASS %d scripts" % CASES.size())

@@ -1,11 +1,88 @@
 -- GodotBridge Lua 运行时辅助。
--- 提供给脚本的入口只有 class 和 export；其余函数供原生适配器通过注册表调用。
+-- 脚本通过宿主访问由 API JSON 生成的成员。
 --
 -- 类表保存方法，_gbExports 保存 export 声明的默认值，_gbBase 指向直接父类。
 -- 每个实例是一张始终为空的表，属性值保存在其元表持有的 _gbStorage 中，
 -- 因此所有写入都会经过 __newindex，并按 export 默认值的种类检查。
 
 local runtime = {}
+local engine, variant = ...
+local GET, SET, CALL, GLOBAL, NEW, INDEX, ASSIGN, OP = 0, 1, 2, 3, 4, 5, 6, 7
+local STRINGIFY, UTILITY = 9, 10
+local function invoke(...)
+    local _, value = engine(...)
+    return value
+end
+
+local class_proxy
+local function member(target, receiver, name)
+    if type(name) ~= "string" then return invoke(INDEX, target, "", name) end
+    local kind, value = engine(GET, target, name)
+    if kind == "enum" then return class_proxy(target .. "." .. name) end
+    if kind == "method" then
+        return function(...)
+            -- Value methods use dot calls so v.dot(v) keeps its argument.
+            if type(target) ~= "userdata" and rawequal(receiver, (...)) then
+                return invoke(CALL, target, name, select(2, ...))
+            end
+            return invoke(CALL, target, name, ...)
+        end
+    end
+    return value
+end
+
+variant.__metatable = "Godot Variant"
+variant.__index = function(v, key) return member(v, v, key) end
+variant.__newindex = function(v, key, value)
+    if type(key) == "string" then
+        engine(SET, v, key, value)
+    else
+        engine(ASSIGN, v, "", key, value)
+    end
+end
+variant.__tostring = function(v) return invoke(STRINGIFY, v, "") end
+variant.__len = function(v) return invoke(CALL, v, "size") end
+variant.__unm = function(v) return invoke(OP, nil, "unm", v) end
+variant.__bnot = function(v) return invoke(OP, nil, "bnot", v) end
+for k, op in pairs({add="+", sub="-", mul="*", div="/", mod="%", pow="^",
+        eq="==", lt="<", le="<=", band="&", bor="|", bxor="~", shl="<<", shr=">>"}) do
+    variant["__" .. k] = function(a,b) return invoke(OP, nil, op, a, b) end
+end
+
+class_proxy = function(key)
+    local function create(...) return invoke(NEW, key, "", ...) end
+    return setmetatable({}, {
+        __call = function(_, ...) return create(...) end,
+        __index = function(proxy, name)
+            if name == "new" then return create end
+            return member(key, proxy, name)
+        end,
+        __newindex = function(_, name, v) engine(SET, key, name, v) end,
+    })
+end
+
+local function resolve(key)
+    local kind, value = engine(GLOBAL, nil, key)
+    if kind == "class" then return class_proxy(key) end
+    if kind == "utility" then return function(...) return invoke(UTILITY, nil, key, ...) end end
+    return value
+end
+
+function runtime.global(env, key)
+    if _G[key] ~= nil or type(key) ~= "string" then return _G[key] end
+    local value
+    if key == "Godot" then
+        value = setmetatable({
+            get = function(v, k) return invoke(INDEX, v, "", k) end,
+            set = function(v, k, x) engine(ASSIGN, v, "", k, x) end,
+            op = function(op, ...) return invoke(OP, nil, op, ...) end
+        }, {__index = function(_, name) return resolve(name) end})
+    else
+        value = resolve(key)
+    end
+    rawset(env, key, value)
+    return value
+end
 
 local EXPORT_MARKER = "__gb_export"
 local FIELD_BASE = "_gbBase"
@@ -56,7 +133,9 @@ local function instance_index(self, name)
     if value ~= nil then
         return value
     end
-    return class_index(metatable._gbClass, name)
+    local declared = class_index(metatable._gbClass, name)
+    if declared ~= nil then return declared end
+    return member(metatable.instance, self, name)
 end
 
 -- 返回值能否写入默认值为 default 的导出属性，以及默认值种类的名称。整数属性只接受整数。
@@ -77,6 +156,12 @@ local function instance_newindex(self, name, value)
         local accepted, kind = check_default(default, value)
         if not accepted then
             error(string.format("property '%s' expects %s", name, kind), 2)
+        end
+    elseif type(name) == "string" and find_member(metatable._gbClass, name) == nil then
+        local kind = engine(GET, metatable.instance, name)
+        if kind == "value" then
+            engine(SET, metatable.instance, name, value)
+            return
         end
     end
     rawset(metatable[FIELD_STORAGE], name, value)
@@ -101,8 +186,9 @@ function runtime.export(default)
     return { [EXPORT_MARKER] = true, default = default }
 end
 
-function runtime.new_instance(cls)
+function runtime.new_instance(cls, instance)
     local metatable = {
+        instance = instance,
         __index = instance_index,
         __newindex = instance_newindex,
         _gbClass = cls,

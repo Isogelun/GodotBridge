@@ -310,11 +310,21 @@ GDExtensionCallError BridgeScriptInstance::call(const godot::StringName &method,
         return error;
     }
 
+    if (runtime_->can_has_method() && !has_method(method)) {
+        error.error = GDEXTENSION_CALL_ERROR_INVALID_METHOD;
+        return error;
+    }
     ValueArena arena;
     std::vector<GB_Value> values(static_cast<size_t>(argc > 0 ? argc : 0));
     for (int i = 0; i < argc; ++i) {
-        const GB_Status status = arena.to_value(*args[i], values[static_cast<size_t>(i)]);
+        const GB_Status status = runtime_->encode(*args[i], values[static_cast<size_t>(i)], arena);
         if (status != GB_OK) {
+            for (const auto &arg : values) if (arg.type == GB_TYPE_VARIANT) runtime_->drop(arg.data.handle);
+            // Godot 先尝试脚本，再调用原生方法。原生参数可能超出当前语言的转换范围。
+            if (runtime_->has_method(plugin_object_, godot::String(method)) == GB_ERROR_NOT_FOUND) {
+                error.error = GDEXTENSION_CALL_ERROR_INVALID_METHOD;
+                return error;
+            }
             to_call_error(status, i, error);
             return error;
         }
@@ -325,7 +335,9 @@ GDExtensionCallError BridgeScriptInstance::call(const godot::StringName &method,
     request.argc = static_cast<uint32_t>(argc > 0 ? argc : 0);
     request.args = values.data();
     GB_Value result{};
-    const GB_Status status = runtime_->invoke(plugin_object_, request, result);
+    LanguageRuntime *runtime = runtime_;
+    const GB_Status status = runtime->invoke(plugin_object_, request, result);
+    for (const auto &arg : values) if (arg.type == GB_TYPE_VARIANT) runtime->drop(arg.data.handle);
     if (status != GB_OK) {
         /* Godot 会直接尝试可选回调。未找到方法时交给引擎处理，脚本异常已由插件报告。 */
         if (status != GB_ERROR_NOT_FOUND && status != GB_ERROR_SCRIPT_EXCEPTION) {
@@ -340,7 +352,7 @@ GDExtensionCallError BridgeScriptInstance::call(const godot::StringName &method,
         to_call_error(status, status == GB_ERROR_TYPE_MISMATCH && argc > 0 ? 0 : -1, error);
         return error;
     }
-    ret = ValueArena::to_variant(result);
+    to_call_error(runtime->decode(result, ret), -1, error);
     return error;
 }
 

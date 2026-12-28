@@ -6,7 +6,10 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
+import time
 from tempfile import TemporaryDirectory
+import xml.etree.ElementTree as ET
 
 
 HERE = Path(__file__).resolve().parent
@@ -60,7 +63,9 @@ def prepare(project, core, lua):
         target = folder / "bin/windows-x86_64"
         target.mkdir(parents=True)
         shutil.copy2(binary, target)
+    shutil.copy2(ROOT / "tests/fixtures/lua/Variants.lua", project / "scripts")
     shutil.copy2(HERE / "runtime.gd", project)
+    shutil.copy2(ROOT / "tests/fixtures/lua/Api.lua", project / "scripts")
     shutil.copy2(ROOT / "tests/fixtures/lua/Checked.lua", project / "scripts")
 
 
@@ -82,12 +87,42 @@ def initialize(project, godot, use_import):
         raise RuntimeError("Godot did not register the Bridge extension")
 
 
+def check_solution(project, godot, expected):
+    solution = project / "GodotBridge Lua Example.slnx"
+    vcxproj = project / ".godotbridge/ide/GodotBridge.vcxproj"
+    reference = ET.parse(solution).find("Project")
+    if reference is None or project / reference.attrib["Path"] != vcxproj:
+        raise RuntimeError("Generated solution does not reference the game project")
+    xml = ET.parse(vcxproj)
+    if reference.attrib["Id"] != xml.findtext(".//{*}ProjectGuid").strip("{}"):
+        raise RuntimeError("Inconsistent solution and project identifiers")
+    items = xml.findall(".//{*}None")
+    files = {(vcxproj.parent / item.attrib["Include"]).resolve() for item in items}
+    if len(files) != len(items):
+        raise RuntimeError("Duplicate file in generated Visual Studio project")
+    if not all(project / path in files for path in expected):
+        raise RuntimeError(f"Missing game files in {vcxproj}: {files}")
+    if Path(xml.findtext(".//{*}LocalDebuggerCommand")).resolve() != godot.resolve():
+        raise RuntimeError("Generated debugger command does not point to Godot")
+    print("SOLUTION_PASS", *expected)
+
+
 def test(project, godot, core, lua, use_import=False):
     prepare(project, core, lua)
     initialize(project, godot, use_import)
+    if sys.platform == "win32":
+        check_solution(project, godot, ["Main.gd", "Main.tscn", "scripts/Character.lua", "project.godot"])
+        legacy = project / "GodotBridge Lua Example.sln"
+        if legacy.exists():
+            raise RuntimeError("Only .slnx should be created by default")
+        config = project / "project.godot"
+        with config.open("a", encoding="utf-8") as settings:
+            settings.write('\n[godotbridge]\nsolution_format="both"\n')
     language = project / "addons/godot_bridge/languages/lua"
     run(godot, project, "--quit-after", "30", marker="LUA_BASIC_PASS")
     script = ("--script", "res://runtime.gd", "--")
+    run(godot, project, *script, "variants", marker="VARIANTS_PASS")
+    run(godot, project, *script, "movement", marker="MOVEMENT_PASS")
     run(godot, project, *script, "lifecycle", marker="INTEGRATION_PASS")
     run(godot, project, *script, "diagnostics", marker="INTEGRATION_PASS",
         expected=("expected integer", "outside int32 range", "intentional failure"))
@@ -116,13 +151,27 @@ def test(project, godot, core, lua, use_import=False):
         (project / name).unlink(missing_ok=True)
     # Before the fix the editor crashed with 0xC0000005 as soon as "Create" was pressed for a Bridge script.
     run(godot, project, "--editor", "res://Main.tscn", "--", "create", marker="CREATE_PASS 4 scripts")
+    if sys.platform == "win32":
+        check_solution(project, godot, ["new_script.lua", "my-player 2.lua", "custom_script.lua"])
+        if r".godotbridge\ide\GodotBridge.vcxproj" not in legacy.read_text(encoding="utf-8"):
+            raise RuntimeError("Missing Visual Studio 2022 project reference")
+        legacy.write_bytes(b"existing solution")
+        modern = project / "GodotBridge Lua Example.slnx"
+        modern.write_bytes(b"<Solution />")
+    run(godot, project, "--editor", "res://Main.tscn", "--", "attached", marker="ATTACH_REOPEN_PASS")
+    if sys.platform == "win32":
+        for path, original in [(legacy, b"existing solution"), (modern, b"<Solution />")]:
+            fallback = path.with_suffix(".GodotBridge" + path.suffix)
+            if path.read_bytes() != original or not fallback.exists():
+                raise RuntimeError(f"Existing solution overwritten or missing fallback: {path}")
+    run(godot, project, *script, "attached", marker="INTEGRATION_PASS")
 
-    (language / "bin/windows-x86_64" / lua.name).rename(project.parent / lua.name)
+    (language / "bin/windows-x86_64" / lua.name).unlink()
     run(godot, project, *script, "missing", marker="INTEGRATION_PASS", expected=("gb_lang_lua.dll",))
 
 
 if __name__ == "__main__":
-    check_virtuals(ROOT / "thirdparty/godot-cpp/gdextension/extension_api-4-8.json")
+    default_api = ROOT / "thirdparty/godot-cpp/gdextension/extension_api-4-8.json"
     run_root = Path.home() / "AppData/Local/GodotBridge/integration-runs"
     run_root.mkdir(parents=True, exist_ok=True)
     parser = argparse.ArgumentParser()
@@ -130,6 +179,29 @@ if __name__ == "__main__":
     parser.add_argument("core", type=Path)
     parser.add_argument("lua", type=Path)
     parser.add_argument("--use-import", action="store_true", help="Exercise native --import shutdown")
+    parser.add_argument("--api", type=Path, default=default_api)
     args = parser.parse_args()
-    with TemporaryDirectory(prefix="godotbridge-", dir=run_root) as temp:
-        test(Path(temp) / "project", args.godot, args.core, args.lua, args.use_import)
+    check_virtuals(args.api)
+    temp = TemporaryDirectory(prefix="godotbridge-", dir=run_root)
+    project = Path(temp.name) / "project"
+    try:
+        test(project, args.godot, args.core, args.lua, args.use_import)
+    finally:
+        # A Windows watcher can keep an empty directory open after Godot exits.
+        # Never suppress errors from Godot or failures to remove actual files.
+        for attempt in range(6):
+            try:
+                temp.cleanup()
+                break
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32):
+                    raise
+                if attempt == 5:
+                    root = Path(temp.name)
+                    if Path(exc.filename) not in (project, root) or any(
+                        entry != project or not entry.is_dir() for entry in root.rglob("*")
+                    ):
+                        raise
+                    print(f"Cleanup deferred, empty directory held by Windows: {root}", file=sys.stderr)
+                    break
+                time.sleep(0.2)

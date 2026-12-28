@@ -15,6 +15,18 @@ func _check(condition: bool, message: String) -> void:
 
 func _run() -> void:
 	match OS.get_cmdline_user_args()[0]:
+		"variants":
+			_variants()
+		"movement":
+			await _movement()
+		"attached":
+			var scene: Node = load("res://Main.tscn").instantiate()
+			scene.set_script(null)
+			root.add_child(scene)
+			var child = scene.get_node("LuaChild")
+			_check(child.get_script() is BridgeLuaScript and child.has_method(&"_ready")
+					and BridgeCore.get_instance_handle(child) != 0, "Lua instance missing after editor save")
+			scene.free()
 		"lifecycle":
 			await _lifecycle()
 			await process_frame
@@ -109,3 +121,58 @@ func _diagnostics() -> void:
 	_check(node.call("set_value", -2147483648) == -2147483648, "A3 recovery")
 	node.free()
 	print("A3 type, range, exception and recovery")
+
+
+func _movement() -> void:
+	for action in ["move_left", "move_right", "move_up", "move_down"]:
+		if not InputMap.has_action(action):
+			InputMap.add_action(action)
+	var player := Node2D.new()
+	player.position = Vector2(640, 360)
+	player.set_script(load("res://scripts/WasdPlayer.lua"))
+	root.add_child(player)
+	player.set_process(false)
+	player.call("_process", 0.5)
+	_check(player.position == Vector2(640, 360), "idle movement")
+	Input.action_press("move_right")
+	player.call("_process", 0.5)
+	_check(player.position.is_equal_approx(Vector2(760, 360)), "horizontal movement")
+	Input.action_press("move_up")
+	player.call("_process", 0.5)
+	var expected := Vector2(760, 360) + Vector2(1, -1).normalized() * 120
+	_check(player.position.is_equal_approx(expected), "diagonal normalization")
+	Input.action_release("move_up")
+	player.set_script(load("res://scripts/Api.lua"))
+	var result = player.call("probe", Vector2(3, 4))
+	_check(result is Vector2 and result.is_equal_approx(expected + Vector2(4, 4)), "engine call and vector roundtrip")
+	Input.action_release("move_right")
+	player.set_script(load("res://scripts/WasdPlayer.lua"))
+	player.set_process(true)
+	Input.action_press("move_down")
+	var before := player.position
+	await process_frame
+	await process_frame
+	Input.action_release("move_down")
+	_check(player.position.y > before.y, "automatic process movement")
+	player.free()
+	if failures == 0:
+		print("MOVEMENT_PASS")
+
+
+func _variants() -> void:
+	var owner := Node3D.new()
+	var child := Node.new()
+	child.name = "Target"
+	owner.add_child(child)
+	root.add_child(owner)
+	owner.set_script(load("res://scripts/Variants.lua"))
+	var value = owner.call("probe", Vector3(1, 2, 3), [42], {"k": "ok"})
+	_check(value is Dictionary and value.get("ok") == true, "variant roundtrip")
+	_check(owner.position.is_equal_approx(Vector3(2, 4, 6)), "native Vector3 write")
+	child.free()
+	_check(owner.call("check_stale") == true, "stale object access")
+	owner.call("collect")
+	_check(_stats().variant_handles == 0, "unreleased Variant handles after Lua GC")
+	owner.free()
+	if failures == 0:
+		print("VARIANTS_PASS")

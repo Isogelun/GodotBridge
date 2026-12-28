@@ -22,4 +22,3 @@ enabled=PackedStringArray("res://addons/godot_bridge/plugin.cfg")
 [godotbridge]
 
 plugin_root="res://addons/godot_bridge"
-script_roots=PackedStringArray("res://scripts")

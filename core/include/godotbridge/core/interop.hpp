@@ -8,7 +8,7 @@
 #include <vector>
 
 /*
- * Godot Variant 与 C ABI 值之间的转换。第一阶段只交换 int、float、bool 和 string，
+ * Godot Variant 与 C ABI 值之间的转换。交换基础值、字符串和 Vector2，
  * 其余类型返回 GB_ERROR_CAPABILITY_MISSING。
  */
 namespace gb::core {

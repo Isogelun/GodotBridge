@@ -3,7 +3,7 @@
   "display_name": "Bridge Lua",
   "script_type": "BridgeLuaScript",
   "extension": "lua",
-  "abi": { "major": 0, "minor": 2 },
+  "abi": { "major": 0, "minor": 4 },
   "entry": "gb_plugin_init",
   "libraries": {
     "windows-x86_64": "bin/windows-x86_64/gb_lang_lua.dll"

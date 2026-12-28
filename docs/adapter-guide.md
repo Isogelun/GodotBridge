@@ -1,248 +1,95 @@
-# 语言适配指南
+# 开发一门新的脚本语言适配器
 
-[文档首页](../README.md) · [运行模型](architecture.md) · [验收用例](delivery.md)
+[文档中心](README.md) · [ABI 0.4](adapters/abi.md) · [验收与排错](delivery.md) · [交付清单](adapters/checklist.md)
 
-这份指南面向开发语言插件、绑定生成器和 IDE 工具的贡献者。下文给出首轮原型的接口草案，实际 ABI 在 Lua 和 C# 两个独立适配器通过联调后再冻结。
+**第一个目标**　让同一份新语言脚本挂到两个已有 Node 上。A 和 B 的生命值初始均为 100。调用 A 的 `receive_hit(50)` 后，A 返回 `unnamed:50`，B 仍为 100。这个目标不依赖跨语言继承、热重载或完整的 API 生成。
+
+先跑[独立宿主](guides/build.md#先跑独立宿主)，再用[最小插件练习](adapters/first-plugin.md)理解函数表。下文以虚构的 **X** 为代号，统一使用 `x`、`Bridge X`、`BridgeXScript`、`.x` 和 `gb_lang_x`。示例名称在接入时需换成真实语言标识。
 
 ## 1. 新增一门语言，从哪里开始
 
-假设准备接入语言 X。先用一个只包含整数属性 `health` 和普通方法 `receive_hit` 的 Node 脚本验证下列工作。
+先决定脚本如何声明整数 `health`、字符串 `title` 和两个公开方法。对照 [Character.lua](../examples/lua/scripts/Character.lua) 实现同样的行为，再加一个 [Counter](../examples/lua/scripts/Counter.lua) 测试首次入树和逐帧调用。保持 Godot 侧的公开名一致，方便复用断言。
 
-| 步骤 | 适配器交付物 | Core 提供的能力 |
+| 你需要实现 | 建议位置 | 可复用的现有代码 |
 |---|---|---|
-| 1. 声明语言 | 稳定语言 ID、显示名、主扩展名、脚本类型名、平台、ABI 版本、能力集合 | 插件发现、版本协商、冲突检查和语言注册 |
-| 2. 提取声明 | 源文件到类型元数据的映射，含原生基类、可见方法、属性和默认值 | 类表、继承校验、编辑器占位实例 |
-| 3. 生成产物 | 可执行脚本或编译模块、依赖、源位置映射 | 加载清单、缓存和构建版本检查 |
-| 4. 创建实例 | 根据模块、类型和已有 owner 句柄创建本语言对象 | 实例身份、Godot 属性和方法访问 |
-| 5. 执行回调 | 调用指定实现、读取和写入属性、返回值转换、本语言异常捕获 | 方法查找、参数检查、错误报告 |
-| 6. 清理状态 | 释放实例、委托、VM 引用和模块资源 | 句柄失效、断开信号、取消已排队的回调 |
+| 语言清单、原生入口、VM 生命周期 | `languages/x/` | [Lua 清单](../languages/lua/plugin.json) · [插件入口](../languages/lua/native/plugin.cpp) |
+| 编辑器声明、运行时类型转换 | `languages/x/native/` | [扫描器](../languages/lua/native/source_scan.cpp) · [值转换](../languages/lua/native/value.cpp) |
+| 节点绑定、回调转发、资源加载 | 在 Core 登记新槽位 | [通用脚本类](../core/src/script/script_classes.cpp) · [实例桥接](../core/src/script/script_instance.cpp) |
+| 示例项目和测试 | `examples/x/`、`tests/fixtures/x/` | [示例入口](../examples/lua/Main.gd) · [临时工程驱动](../tests/integration/run.py) |
 
-先通过[基础用例](delivery.md#basic)。之后按能力增加信号、异步、跨语言继承、调试器和导出。没有编译阶段的语言可以直接加载源码。原生语言可以直接加载动态库。两者都要实现相同的基本实例行为。
+## 2. 构建适配器并协商 ABI
 
-### 插件清单与能力协商
+在[根构建配置](../CMakeLists.txt)的 Lua 子目录旁登记 `add_subdirectory(languages/x)`。下列是 `languages/x/CMakeLists.txt` 的起点，文件名与运行时链接目标按实际工程补充。
 
-插件作者需要向 Core 说明如何发现和加载插件。下面是最小 Lua 适配器在 `languages/lua/plugin.json` 中的拟议声明。路径相对于[发行包](project-structure.md#插件发行包)中的清单。ABI 数字只用于演示，当前尚未分配正式版本。
+```cmake
+add_library(gb_lang_x SHARED native/plugin.cpp)
+target_link_libraries(gb_lang_x PRIVATE gb_sdk_c)
+if(MSVC)
+    target_compile_options(gb_lang_x PRIVATE /utf-8)
+endif()
+set_target_properties(gb_lang_x PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+    OUTPUT_NAME gb_lang_x)
+```
+
+用目标语言的 SDK 或运行时库链接这个插件，保持 Core 无需链接该 VM。通过 [C 头文件](../sdk/c/include/godotbridge/godotbridge.h)导出 `gb_plugin_init`。按[接口约定](adapters/abi.md)填入九个必需函数。先在独立宿主中验证一轮加载、两个实例、失败输入、恢复、逆序释放。此时不需要 Godot 节点。
+
+## 3. 让 Godot 找到并绑定 X
+
+在 [language_slots.inc](../core/src/script/language_slots.inc) 增加一行，保留现有 Lua 槽位。
+
+```cpp
+GB_LANGUAGE(BridgeXScript, "x", "Bridge X", "x")
+```
+
+创建 `languages/x/plugin.json`。`extension` 不含点，库路径相对于清单。务必同时核对插件实际返回的版本。
 
 ```json
 {
-  "id": "lua",
-  "display_name": "Bridge Lua",
-  "script_type": "BridgeLuaScript",
-  "extension": "lua",
-  "abi": { "major": 1, "minor": 0 },
+  "id": "x",
+  "display_name": "Bridge X",
+  "script_type": "BridgeXScript",
+  "extension": "x",
+  "abi": { "major": 0, "minor": 4 },
   "entry": "gb_plugin_init",
-  "libraries": {
-    "windows-x86_64": "bin/windows-x86_64/gb_lang_lua.dll"
-  },
-  "capabilities": ["cross_language_derived", "invoke_super"]
+  "libraries": { "windows-x86_64": "bin/windows-x86_64/gb_lang_x.dll" },
+  "capabilities": []
 }
 ```
 
-Core 先检查清单中的平台、入口和注册冲突。加载后，实际可用能力取决于插件返回的函数表、运行时依赖和宿主支持范围。任一必要入口缺失，拒绝对应功能并指出具体原因。清单里没有写出的可选能力默认关闭。
+运行完整配置后，用 `cmake --build $out --config Release --target gb_core gb_lang_x` 重新编译。将产物和清单放到测试项目的对应位置。
 
-| 能力名草案 | 插件必须提供的行为 | 验证方式 |
-|---|---|---|
-| 基础能力，始终必需 | 加载模块、创建实例、读写属性、执行方法、处理错误、释放实例 | A1 至 A6 |
-| `cross_language_base` | 可作为其他语言的父类，支持反向虚调用和指定父类方法体入口 | X1 中的 C#，X3 中的 Lua |
-| `cross_language_derived` | 可绑定其他语言父类、覆盖虚方法并访问继承的属性 | X1 中的 Lua，X3 中的 C# |
-| `invoke_super` | 使用当前声明类定位直接父类，不能重新进入同一覆盖方法 | 逐次核对 X1 的 50、50、40 和调用次数 |
-| `signals` | 保存连接令牌，正确释放回调与语言对象 | X2 解绑后不触发 |
-| `async` | 在主线程调度完成事件，丢弃已失效实例的回调 | A4 和 X2 |
-| `tool_script` | 明确标记允许运行的编辑器脚本，普通脚本保持占位行为 | 对照 A2 及显式工具脚本场景 |
-| `hot_reload` | 能迁移声明状态，在失败时恢复旧版本 | 执行[热重载与失败回退](architecture.md#热重载与失败回退)各分支 |
-
-例如上面的最小 Lua 插件可以声明用于 X1 的子类行为。它尚未声明信号与异步能力，因此 X2 仍需单独实现和验证。若将继承方向改成 C# 继承 Lua，构建器应先检查 Lua 是否提供 `cross_language_base`。
-
-### 拆分运行时和工具职责
-
-| 接口角色草案 | C# | Lua | C++ | TypeScript |
-|---|---|---|---|---|
-| `Analyzer` 提取公开声明 | Roslyn | 注解与静态声明 | 脚本标记与 Clang AST | TypeScript Compiler API |
-| `Compiler` 产生可执行模块 | MSBuild、Roslyn | 直接使用源码或受控字节码 | Clang 或 MSVC | Bun 转译与打包 |
-| `Runtime` 管理对象与调用 | CoreCLR | Lua VM | 原生模块加载器 | JS 宿主，优先验证 Bun |
-| `BindingGenerator` 生成绑定 | 托管代理 | Lua C API 与 LuaLS | 代理头与注册入口 | JS 模块与类型声明 |
-| `Debugger` 定位源码 | 托管符号 | Lua 调试钩子 | 原生符号 | 后端调试协议与源码映射 |
-| `Exporter` 汇总依赖 | 程序集、运行时配置 | 脚本和模块 | 动态库及依赖 | JS 产物、宿主与包依赖 |
-
-这些是工具和插件作者之间的职责边界。普通脚本进入游戏时无需初始化分析器、编译器或调试器。各模块建议放置位置见[各语言插件内部](project-structure.md#各语言插件内部)。
-
-## 2. 接口如何划分
-
-开发期的 `Analyzer`、`Compiler`、`BindingGenerator`、`Debugger` 和 `Exporter` 可以是独立工具。运行时只加载原生适配器及其必要依赖。生成后的代码与插件协作完成调用转发。
-
-### 语言插件接口
-
-初始化时，Core 提供宿主服务表，插件填入自己的函数表。下图的箭头从调用方指向提供服务的一方。插件私有句柄只在所属插件内解引用。
-
-```mermaid
-flowchart TB
-    subgraph host["GodotBridge Core"]
-        dispatch["实例管理与方法分发"]
-        service["Godot 对象访问、虚分发与诊断"]
-    end
-    subgraph abi["SDK · 版本化 C ABI"]
-        pluginApi["GB_PluginApi · 插件函数表"]
-        hostApi["GB_HostApi · 宿主服务表"]
-    end
-    subgraph plugin["语言 X 插件"]
-        adapter["原生适配器"]
-        objects["VM 引用或原生脚本对象"]
-    end
-    dispatch -->|创建实例、调用、释放| pluginApi
-    pluginApi --> adapter
-    adapter <-->|私有句柄| objects
-    adapter -->|访问 owner 或调用父类| hostApi
-    hostApi --> service
+```text
+res://addons/godot_bridge/
+├── godot_bridge.gdextension
+├── bin/windows-x86_64/gb_core.dll
+└── languages/x/
+    ├── plugin.json
+    └── bin/windows-x86_64/gb_lang_x.dll
 ```
 
-### 版本化 C ABI 草案
+部署 VM 所需的附加依赖。保留现有 Lua 插件便于做共存验证。[现有部署脚本](../examples/lua/deploy_bridge.ps1)只复制 Lua 和 Core，不能自动部署 X。当前 Core 在编译期建立资源类，单独复制清单与 DLL 无法新增语言。
 
-每个插件导出单一入口，协商宿主服务表和插件函数表。以下是接口形状示意，类型定义和平台调用约定尚未发布。
+运行 `print(BridgeCore.get_languages())`，检查 X 的 `loaded` 为真。Godot 先注册槽位，再扫描清单，加载 DLL 后才匹配 ID、脚本类型和扩展名。菜单能选到 X 只证明注册完成。详见[启动图](reference/lua-runtime.md#启动与绑定)。
 
-```c
-GB_Status gb_plugin_init(
-    const GB_HostApi *host,
-    GB_PluginApi *out_plugin
-);
-```
+## 4. 分开实现声明和执行
 
-两张表都以 `abi_major`、`abi_minor`、`struct_size` 开头。调用方在写出表之前提供其容量。主版本不符时拒绝加载。次版本只允许在尾部追加字段，读取前检查大小、能力位和函数指针。能力位不能替代必需入口检查。
+**编辑器**　为 `scan_source` 实现只读分析。逐条调用声明访问器，按 `kind` 填写属性或方法。属性给出类型名、名称、默认值和行号，方法给出类型名、名称、显式参数数和行号。不能为了展示 Inspector 执行脚本中的顶层业务代码。用一个只有方法的脚本确认仍能取得类名。
 
-| 方向 | 操作草案 | 关键语义 |
-|---|---|---|
-| Core → 插件 | `initialize`、`shutdown` | 每个运行时有独立上下文，禁止初始化失败后继续创建实例 |
-| Core → 插件 | `load_module`、`release_module` | 模块绑定构建版本，最后一个实例和活动调用退出后才能释放 |
-| Core → 插件 | `create_instance`、`destroy_instance` | 接收 owner 句柄，创建或释放插件私有状态 |
-| Core → 插件 | `invoke_declared`、`get_property`、`set_property` | 直接执行 Core 已选定的声明层，不得再次从最派生类查找同一调用 |
-| Core → 插件 | `tick`（可选） | 在帧预算内推进事件循环。无任务时立即返回 |
-| 插件 → Core | `resolve_owner`、`call_godot` | 验证对象身份，通过宿主访问 Godot |
-| 插件 → Core | `invoke_virtual`、`invoke_super` | 分别从最派生类和当前声明类的父类开始查找 |
-| 插件 → Core | `retain_value`、`release_value`、`report_error` | 管理跨调用数据和可定位的错误 |
+**运行时**　`load_module` 读取模块，`create_instance` 接收已有 owner 和实例句柄。每个节点独立保存可变状态。通过 `has_method` 探测可选生命周期，再由 `invoke_declared` 按名称调用。实现 `get_property`、`set_property`，统一处理默认值和类型错误。不要自行再派发一遍 `_process`。
 
-### 不能依赖的隐含行为
+**编译型语言**　先写出原始路径、编译产物和类型入口的对应关系。当前模块缓存按路径与源码复用，修改外部依赖可能不改变主脚本内容。首轮先验证停止游戏后重建并重启。增量失效和运行中换库要另设用例。
 
-- 跨动态库只使用固定宽度数值、带长度的 UTF-8 字符串、明确布局的结构和不透明句柄。不要跨模块传递 STL 容器、C++ 异常或依赖 godot-cpp 对象的内存布局。
-- 参数数组和输入字符串默认借用到当前调用结束。返回值写到宿主提供的槽位，字符串和容器由宿主复制或持有。若插件需要跨帧保留值，必须显式保留并配对释放。
-- 成功且返回空值和调用失败必须可区分。所有失败经状态码返回。建议至少区分未找到方法、参数类型错误、溢出、实例失效、脚本异常、能力缺失、版本不兼容。
-- 诊断应包含语言、脚本路径、类型和方法、原始异常，尽可能带行列与跨语言调用栈。用户脚本异常不能穿过 ABI。原生崩溃不会被这层接口自动隔离。
-- 每个能力按实际结果声明。例如支持作为跨语言子类和支持作为跨语言父类应分别标记。调试、导出和热重载都需要独立测试。
+**替换 Lua 特例**　检查 [BridgeLanguage 模板与关键字](../core/src/script/script_classes.cpp)、[IDE 文件筛选](../examples/lua/addons/godot_bridge/solution.gd) 与 [脚本路径规则](../core/src/reflection/script_path.cpp)。创建 X 文件时应使用本语言的模板和命名规则，同时保留 Lua 行为。测试空类、只有方法、只有属性、辅助模块和语法错误。
 
-## 3. 从元数据生成可用绑定
+## 5. 跑通两个调用方向
 
-[示例数据](examples/character.json) 描述 C# 的 `game.Character` 和 Lua 的 `game.Knight`。文件是工具和测试共同使用的输入示例，脚本路径为目标项目中的示例路径。
+1. **Godot 调用 X**。给 `Main` 下的 `CharacterA`、`CharacterB` 挂同一份 X 脚本。复制[最小回归场景](adapters/checklist.md#最小回归场景)，将 `language_id` 改为 `x`。正确结果是 `ADAPTER_PASS` 和退出码 0。脚本缺失、状态串用、旧句柄仍有效均应失败。
+2. **X 调用 Godot**。包一层 `engine_access`，先读写已有 Node2D 的 position，然后处理输入单例、原生方法、向量运算和失效对象。对照[移动夹具](../tests/fixtures/lua/Api.lua)与[复杂值夹具](../tests/fixtures/lua/Variants.lua)。保留相同输入和断言，替换语言语法。
+3. **验证错误边界**。让同一实例先接受合法值，再触发错误类型、越界和主动异常。检查源位置、状态未变和下一次合法调用。对比 [Checked.lua](../tests/fixtures/lua/Checked.lua)，其中 int32 约束由测试脚本显式实现。
 
-| 字段 | 规则 |
-|---|---|
-| `schema_version` | 描述文件格式版本，独立于插件 ABI 和引擎版本 |
-| `type_key`、`base` | 项目内唯一类型键和直接父类键。`godot.` 前缀表示引擎原生类型 |
-| `source`、`language` | 原始资源路径和稳定语言 ID |
-| `name`、`native_name` | 跨语言公开名和本语言符号。链接时检查名称冲突，运行时不猜测大小写 |
-| `params`、`returns`、`type` | 参数顺序、返回值和属性类型。覆盖方法的签名必须兼容 |
-| `dispatch` | `direct` 为普通调用，`virtual` 新建方法槽，`override` 复用祖先的方法槽 |
-| `exported`、`writable`、`default` | Inspector 可见性、可写性和实例默认值。子类继承属性时不重复声明默认值 |
+## 6. 回收资源并提交验证记录
 
-### 类型转换的第一批约定
+先使旧实例无效，再解除 VM 引用。模块在最后一个资源引用释放时才可卸载。对后台 GC 的语言，要安排在允许访问 Godot 的线程回收宿主句柄。分别验证重挂、节点销毁、VM 关闭和初始化后未绑定任何节点便退出的情况。
 
-| 公开类型 | Godot 值 | 适配要求 |
-|---|---|---|
-| `bool` | BOOL | 不隐式接收字符串或整数 |
-| `int32` | INT | 写入前检查范围，拒绝小数和越界值 |
-| `int64` | INT | JS 侧完整范围使用 bigint，避免超过安全整数后丢失精度 |
-| `float64` | FLOAT | 脚本侧双精度，转引擎数学类型时遵循目标构建的精度 |
-| `string` | STRING | 按 UTF-8 字节长度传递，包含中文和内嵌零字符的往返测试 |
-| `godot.Node` 等对象 | OBJECT | 用句柄维持身份，已释放对象返回明确错误 |
-| `void` | 无返回值 | 调用仍需要成功或失败状态 |
-
-数学类型、数组、字典、Callable 和 Signal 分批增加。提供容器前先写明共享、复制、可变性和释放规则。跨语言默认只公开具备明确转换规则的签名。
-
-### 示例的预期源码
-
-以下是目标语法，尚不能直接运行。C# 的 `Node` 来自计划生成的绑定。Lua 的 `class`、`export` 和 `super` 由适配器提供。
-
-```csharp
-using Godot;
-
-namespace Game;
-
-public partial class Character : Node
-{
-    [Export] public int Health { get; set; } = 100;
-    public void ReceiveHit(int damage) => TakeDamage(damage);
-    public virtual void TakeDamage(int damage) => Health -= damage;
-}
-```
-
-```lua
-local Character = require("project.Character")
-local Knight = class("Knight", Character)
-Knight.armor = export(10)
-
-function Knight:take_damage(damage)
-    super(self, Knight):take_damage(math.max(0, damage - self.armor))
-end
-
-return Knight
-```
-
-分析器将项目命名空间映射显式写入元数据，本例把 `Game.Character` 映射到 `game.Character`。生成器同时产出 IDE 声明与运行时代理。C# 代理覆盖 `TakeDamage` 并发起虚调用，另提供调用 `base.TakeDamage` 的入口，供 Lua 的 `super` 使用。详细轨迹见[方法分发](architecture.md#4-跨语言方法分发)。
-
-## 4. 四种语言各自需要解决什么
-
-### 四种语言的运行时
-
-从左到右依次是适配器、宿主和游戏代码。虚线表示尚需通过 [B1](delivery.md#b1) 验证的嵌入路径。开发机安装了 Bun 并不能证明这条路径可用。
-
-```mermaid
-flowchart LR
-    api["Core<br/>C ABI"]
-    api --> cs["C# 适配器"]
-    cs --> clr["hostfxr 与 CoreCLR"]
-    clr --> dll["托管桥接程序集<br/>与游戏程序集"]
-    api --> lua["Lua 适配器"]
-    lua --> vm["Lua 5.4 VM"]
-    vm --> scripts["Lua 模块与实例表"]
-    api --> cpp["C++ 适配器"]
-    cpp --> loader["原生模块加载器"]
-    loader --> native["游戏动态库<br/>与脚本代理"]
-    api --> ts["TypeScript 适配器"]
-    ts --> js["JS 后端接口"]
-    js -.-> bun["进程内 Bun<br/>待验证"]
-    bun -.-> game["TS / JS 模块"]
-```
-
-### C# · 标准 Godot 内托管 CoreCLR
-
-- 原生宿主通过 [nethost 和 hostfxr](https://learn.microsoft.com/dotnet/core/tutorials/netcore-hosting) 加载匹配的运行时配置，再加载托管桥接程序集和游戏程序集。先验证框架依赖部署，再单独评估随游戏分发运行时。
-- 开发期保留 `.csproj`、MSBuild、NuGet 和 Roslyn。使用生成绑定实现常见 `Godot` 命名空间和生命周期写法，逐项测试源码兼容性。不要引用依赖引擎内置 .NET 模块的官方 GodotSharp。
-- 检查 GC 句柄、委托和异步任务的释放。需要重新加载时研究可回收的 `AssemblyLoadContext`。程序集卸载与整个 CoreCLR 的生命周期分开处理。
-
-### Lua · 最小通用适配器
-
-- 使用 [Lua 5.4 C API](https://www.lua.org/manual/5.4/manual.html)。每个节点创建独立的实例表，使用注册表引用保存对象。Godot 对象通过带代次检查的 userdata 访问。
-- 对脚本执行使用受保护调用，错误路径也要恢复栈顶。实例释放时解除注册表引用，协程恢复前检查所属实例。
-- 动态类型通过显式声明或可静态读取的注解补足。生成 LuaLS 声明供外部 IDE 使用。
-
-### C++ · 直接挂载源码，运行已编译模块
-
-- 首版使用 MSVC 或 Clang 增量编译项目动态库。脚本入口需显式标记，例如计划中的 `GB_SCRIPT(Player)`。生成器可先读取受限声明，后续接入 Clang AST。
-- 用户脚本基类是绑定已有 owner 的代理。不要在构造器中额外创建 Node，也不要把用户脚本作为新的引擎节点类型重复注册。Core 的 GDExtension 和游戏脚本动态库有独立生命周期。
-- 首版停止游戏后重建，编译失败保留上一次可用模块。运行时换库应先解决旧函数指针、静态对象、线程和信号回调问题。参考 [Jenova Runtime](https://github.com/Jenova-Framework/Jenova-Runtime) 的开发体验，复用前单独核查许可。
-
-### TypeScript · 优先验证 Bun
-
-将 TypeScript 分析、转译、JS 绑定及运行时宿主拆开。默认优先用 Bun 作为开发工具链，可用 TypeScript Compiler API 做静态分析。转译成功不能替代类型检查。
-
-| 选项 | 能验证的能力 | 限制和决策 |
-|---|---|---|
-| 完整 Bun 进程内托管 | 在同一进程中调用 Bun API 并同步访问 Godot | 首选目标。先做独立验证，保留版本、构建补丁和退出行为记录 |
-| Bun 转译 + JavaScriptCore 或其他 JS 引擎 | 可运行兼容子集，继续开发 JS 绑定 | 必须标明后端和缺失 API。采用前需形成独立决策 |
-| Bun 独立进程 | 构建、编辑器工具、异步服务 | IPC 会影响逐帧同步调用，不纳入第一轮节点运行时 |
-
-目前查到的 [Bun 嵌入需求](https://github.com/oven-sh/bun/issues/12017) 和[已关闭、未合并的嵌入 PR](https://github.com/oven-sh/bun/pull/39362) 尚不足以建立稳定的 C++ 宿主方案。[Node-API](https://bun.com/docs/runtime/node-api) 和 [FFI](https://bun.com/docs/runtime/ffi) 允许 Bun 加载原生代码。Godot 还需要反向创建、调度和停止 Bun。[Bun 1.5 的可执行文件编译](https://bun.com/blog/bun-v1.5) 也需要和动态库嵌入分开评估。实施前重新检查上游状态，按[用例 B1](delivery.md#b1)决定结果。
-
-## 5. 提交适配器时附带什么
-
-- 支持的平台、目标 Godot 版本、运行时和编译器版本、外部依赖与许可。
-- 最小场景、构建步骤、脚本源码、对应元数据和预期输出。
-- 已通过的用例编号、已知限制，以及缺失运行时或构建失败时的错误样例。
-- 生成文件的来源和重建方式。复用上游代码时记录提交和相应许可证，随发布物保留需要的声明。
+按[验收指南](delivery.md)连续装卸场景并与 Lua 共存测试。现在的 `tests/integration/run.py` 含 Lua 专有目录、类名、DLL 名和诊断字符串。把这些参数提取到新测试或独立夹具中，复用 Godot 断言，确保 CTest 列表确实出现 X 的测试。最后填写[适配任务单](adapters/checklist.md)。任何未验证能力继续标为未测。

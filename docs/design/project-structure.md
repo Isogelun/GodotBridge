@@ -1,10 +1,14 @@
 # 目录结构与模块分工
 
-[首页](../README.md) · [架构原理](architecture.md) · [游戏项目工作流](game-workflow.md) · [语言适配](adapter-guide.md)
+[文档中心](../README.md) · [新语言实操教程](../adapter-guide.md)
+
+> **目标设计**　保留多语言规划和接口提案。当前可调用入口见 [ABI 0.4](../adapters/abi.md)，已落地的测试见[验收指南](../delivery.md)。
+
+[首页](../../README.md) · [架构原理](architecture.md) · [游戏项目工作流](game-workflow.md) · [语言适配](language-model.md)
 
 维护 GodotBridge 时会遇到三棵目录树。**框架仓库**保存可维护的源码，**插件发行包**交付给游戏开发者，**游戏项目**保存场景、业务脚本和可再生成的本地缓存。三者不能按同一套规则提交或打包。
 
-> 当前实际文件只有根目录的 `README.md` 和 `docs/` 下的文档与示例数据。下列源码、配置、二进制和测试路径是拟议布局，按里程碑逐步建立。目录名用于约定职责，不要求先创建空目录。
+> 当前实现包含 `core/`、`sdk/c/`、`languages/lua/`、`tools/generate_engine_api.py`、`examples/lua/` 与 `tests/`。编辑器插件当前位于 `examples/lua/addons/godot_bridge/`，Lua 运行时辅助脚本已编入 DLL。下文展示长期布局，实际文件见[复用边界](../reference/lua-runtime.md#2-哪些代码应复用)。
 
 ## 框架仓库
 
@@ -154,7 +158,7 @@ addons/godot_bridge/
 |---|---|---|
 | 新增语言 X | `languages/x/` 和插件清单 | 独立插件示例、A1 至 A6、平台依赖 |
 | 暴露一种新的 Godot 数学类型 | `tools/codegen/model/` 和各语言 `bindings/` | 精度、复制行为、往返测试、IDE 声明 |
-| 修复父类调用重复进入覆盖方法 | `core/src/dispatch/` 及对应代理生成器 | [X1](delivery.md#x1) 和 [X3](delivery.md#x3-反方向继承) 的调用次数 |
+| 修复父类调用重复进入覆盖方法 | `core/src/dispatch/` 及对应代理生成器 | [X1](roadmap.md#x1) 和 [X3](roadmap.md#x3-反方向继承) 的调用次数 |
 | 修复卸下脚本后的延迟回调 | `core/src/object/`、`interop/` 和插件回调释放逻辑 | A4、A5、X2 与销毁顺序 |
 | 为 SDK 增加函数 | `sdk/c/`、`sdk/cpp/` 和宿主服务表 | 旧版插件、结构大小、能力协商与错误信息 |
 | 修复发布包缺库 | `tools/packaging/`、`editor/addons/godot_bridge/export/` | 无开发 SDK 的干净环境启动 |
@@ -164,4 +168,4 @@ addons/godot_bridge/
 1. Core 开发者在 `tests/unit/` 用两个测试适配器实现一次虚调用与一次父类调用。这里可以先不启动真实 VM。
 2. 工具开发者用 [character.json](examples/character.json) 检查类型键、方法槽、签名和两个公开属性。初期直接读取该示例，避免并行维护多个不一致的副本。
 3. C# 和 Lua 开发者分别在自己的语言目录实现对象绑定、显式父类入口及覆盖方法。把用户可读的脚本放进 `examples/mixed_language/scripts/`。
-4. 集成开发者在 `tests/integration/` 启动同一示例场景，按 [X1](delivery.md#x1) 断言两个角色的最终状态。若为自动化测试补充无头入口，明确返回成功或失败退出码，避免只打印日志后一直等待。
+4. 集成开发者在 `tests/integration/` 启动同一示例场景，按 [X1](roadmap.md#x1) 断言两个角色的最终状态。若为自动化测试补充无头入口，明确返回成功或失败退出码，避免只打印日志后一直等待。

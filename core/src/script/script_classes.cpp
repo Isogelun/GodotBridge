@@ -833,9 +833,13 @@ godot::Dictionary BridgeLanguage::_validate(const godot::String &p_script, const
     return result;
 }
 
-godot::String BridgeLanguage::_validate_path(const godot::String & /*p_path*/) const
+godot::String BridgeLanguage::_validate_path(const godot::String &p_path) const
 {
-    return godot::String();
+    godot::String reason;
+    if (slot_ != nullptr) {
+        script_path::is_script(p_path, godot::String(slot_->extension), reason);
+    }
+    return reason;
 }
 
 godot::Object *BridgeLanguage::_create_script() const
@@ -1217,6 +1221,10 @@ godot::Error BridgeScriptSaver::_save(const godot::Ref<godot::Resource> &p_resou
         return godot::ERR_INVALID_PARAMETER;
     }
     godot::String error;
+    if (!script_path::is_script(p_path, godot::String(slot_->extension), error)) {
+        ERR_PRINT("[GodotBridge] Cannot save script " + quoted(p_path) + ": " + error);
+        return godot::ERR_FILE_BAD_PATH;
+    }
     if (!text_file::write(p_path, script->source_code(), error)) {
         ERR_PRINT("[GodotBridge] " + error);
         return godot::ERR_FILE_CANT_WRITE;

@@ -327,7 +327,7 @@ bool LanguageRuntime::load(const godot::String &manifest_path, godot::String &er
                     "); the plugin must be built against GodotBridge SDK ABI " + godot::String::num_int64(GB_ABI_MAJOR) +
                     "." + godot::String::num_int64(GB_ABI_MINOR));
     }
-    if (api.abi_major != GB_ABI_MAJOR || api.struct_size > sizeof(api) ||
+    if (api.abi_major != GB_ABI_MAJOR || api.abi_minor > GB_ABI_MINOR || api.abi_minor != minor || api.struct_size > sizeof(api) ||
         api.struct_size < offsetof(GB_PluginApi, set_property) + sizeof(api.set_property)) {
         return fail("reported ABI " + godot::String::num_int64(api.abi_major) + "." + godot::String::num_int64(api.abi_minor) +
                     " with a function table of unexpected size " + godot::String::num_int64(api.struct_size));
@@ -406,6 +406,7 @@ void LanguageRuntime::shutdown()
         context_ = nullptr;
     }
 
+    values_.clear();
     /* 4. 卸载动态库。 */
     if (library_ != nullptr) {
         platform_free_library(library_);
@@ -606,6 +607,7 @@ GB_HostApi LanguageRuntime::host_api() const
     host.abi_minor = GB_ABI_MINOR;
     host.struct_size = sizeof(host);
     host.host_context = const_cast<LanguageRuntime *>(this);
+    host.engine_access = &LanguageRuntime::engine_access;
     host.resolve_owner = &LanguageRuntime::resolve_owner;
     host.report_error = &LanguageRuntime::report_error;
     return host;
@@ -772,6 +774,7 @@ godot::Dictionary LanguageRuntime::describe() const
     result["display_name"] = display_name_;
     result["script_type"] = script_type_;
     result["extension"] = extension_;
+    result["variant_handles"] = static_cast<int64_t>(values_.size());
     result["loaded"] = loaded_;
     result["stopping"] = stopping_;
     result["manifest_path"] = manifest_path_;
@@ -784,9 +787,10 @@ godot::Dictionary LanguageRuntime::get_stats() const
 {
     godot::Dictionary result;
     result["language"] = id_;
+    result["variant_handles"] = static_cast<int64_t>(values_.size());
     result["instances"] = live_instances_;
     result["script_instances"] = static_cast<uint64_t>(instances.live_count());
-    /* 第一阶段不连接 Godot 信号，也没有异步任务；Core 只通过脚本实例回调接收生命周期。 */
+    /* 此计数仅包含 Core 调度的回调，不包含 Godot 自身的 Signal 连接。 */
     result["callback_connections"] = static_cast<uint64_t>(0);
     result["pending_tasks"] = pending_tasks_;
     result["modules"] = static_cast<uint64_t>(modules_.size());

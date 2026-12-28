@@ -15,7 +15,9 @@ if(GB_BUILD_GODOT_INTEGRATION_TESTS)
         message(FATAL_ERROR "Godot integration tests require GB_BUILD_CORE and a valid GB_GODOT_EXECUTABLE")
     endif()
     find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME engine_api_generation
+        COMMAND Python3::Interpreter -B "${CMAKE_CURRENT_SOURCE_DIR}/unit/engine_api.py" "${GB_API_FILE}")
     add_test(NAME lua_godot_integration
         COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/integration/run.py
-            "${GB_GODOT_EXECUTABLE}" $<TARGET_FILE:gb_core> $<TARGET_FILE:gb_lang_lua>)
+            "${GB_GODOT_EXECUTABLE}" $<TARGET_FILE:gb_core> $<TARGET_FILE:gb_lang_lua> --api "${GB_API_FILE}")
 endif()

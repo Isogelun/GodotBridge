@@ -40,6 +40,13 @@ GB_Status ValueArena::to_value(const godot::Variant &variant, GB_Value &out)
         out.type = GB_TYPE_FLOAT;
         out.data.float_value = variant.operator double();
         return GB_OK;
+    case godot::Variant::VECTOR2: {
+        const godot::Vector2 v = variant;
+        out.type = GB_TYPE_VECTOR2;
+        out.data.vector2 = {v.x, v.y};
+        return GB_OK;
+    }
+    case godot::Variant::STRING_NAME:
     case godot::Variant::STRING:
         out.type = GB_TYPE_STRING;
         out.data.string = borrow_string(strings_, variant.operator godot::String());
@@ -56,6 +63,8 @@ GB_Status ValueArena::to_value(const godot::Variant &variant, GB_Value &out)
 godot::Variant ValueArena::to_variant(const GB_Value &value)
 {
     switch (value.type) {
+    case GB_TYPE_VECTOR2:
+        return godot::Vector2(static_cast<real_t>(value.data.vector2.x), static_cast<real_t>(value.data.vector2.y));
     case GB_TYPE_BOOL:
         return godot::Variant(value.data.bool_value != 0);
     case GB_TYPE_INT:
@@ -82,6 +91,8 @@ GDExtensionVariantType ValueArena::variant_type(const GB_Value &value)
         return GDEXTENSION_VARIANT_TYPE_FLOAT;
     case GB_TYPE_STRING:
         return GDEXTENSION_VARIANT_TYPE_STRING;
+    case GB_TYPE_VECTOR2:
+        return GDEXTENSION_VARIANT_TYPE_VECTOR2;
     case GB_TYPE_OBJECT:
         return GDEXTENSION_VARIANT_TYPE_OBJECT;
     default:

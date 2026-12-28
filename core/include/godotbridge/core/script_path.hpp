@@ -6,7 +6,7 @@
 /* 脚本资源路径规则：只有约定目录下的文件才被视为可挂载脚本。 */
 namespace gb::core::script_path {
 
-/* 返回配置的脚本根目录，默认为 res://scripts。 */
+/* 默认允许脚本与场景放在一起。项目可显式指定更窄的根目录。 */
 godot::PackedStringArray script_roots();
 
 /* 不把生成目录、依赖目录和缓存目录中的文件当作脚本。 */

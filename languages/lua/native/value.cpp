@@ -27,6 +27,20 @@ GB_Status push_value(lua_State *L, const GB_Value &value)
         }
         lua_pushlstring(L, value.data.string.data, static_cast<size_t>(value.data.string.len));
         return GB_OK;
+    case GB_TYPE_VARIANT: {
+        auto *slot = static_cast<uint64_t *>(lua_newuserdatauv(L, sizeof(uint64_t), 0));
+        *slot = value.data.handle;
+        luaL_setmetatable(L, "gb.Variant");
+        return GB_OK;
+    }
+    case GB_TYPE_VECTOR2:
+        lua_createtable(L, 0, 2);
+        lua_pushnumber(L, value.data.vector2.x);
+        lua_setfield(L, -2, "x");
+        lua_pushnumber(L, value.data.vector2.y);
+        lua_setfield(L, -2, "y");
+        luaL_setmetatable(L, "gb.Vector2");
+        return GB_OK;
     case GB_TYPE_OBJECT:
         return GB_ERROR_CAPABILITY_MISSING;
     case GB_TYPE_VOID:
@@ -57,6 +71,23 @@ GB_Status read_value(lua_State *L, int index, GB_Value &out)
             out.data.float_value = static_cast<double>(lua_tonumber(L, index));
         }
         return GB_OK;
+    case LUA_TUSERDATA: {
+        auto *slot = static_cast<uint64_t *>(luaL_testudata(L, index, "gb.Variant"));
+        if (!slot || !*slot) return GB_ERROR_TYPE_MISMATCH;
+        out.type = GB_TYPE_VARIANT;
+        out.data.handle = *slot;
+        return GB_OK;
+    }
+    case LUA_TTABLE: {
+        if (!lua_getmetatable(L, index)) return GB_ERROR_TYPE_MISMATCH;
+        lua_pushliteral(L, "instance");
+        lua_rawget(L, -2);
+        bool valid = lua_isinteger(L, -1);
+        out.type = GB_TYPE_INSTANCE;
+        out.data.handle = static_cast<uint64_t>(lua_tointeger(L, -1));
+        lua_pop(L, 2);
+        return valid ? GB_OK : GB_ERROR_TYPE_MISMATCH;
+    }
     case LUA_TSTRING: {
         size_t len = 0;
         const char *data = lua_tolstring(L, index, &len);

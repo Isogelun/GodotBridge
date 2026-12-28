@@ -15,6 +15,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <unordered_map>
 
 namespace godot {
 class Object;
@@ -168,6 +169,15 @@ public:
     bool matches_slot(const godot::String &slot_script_type, const godot::String &slot_extension) const;
 
 private:
+    std::unordered_map<uint64_t, godot::Variant> values_;
+    uint64_t next_value_ = 1;
+public:
+    GB_Status encode(const godot::Variant &, GB_Value &, ValueArena &);
+    GB_Status decode(const GB_Value &, godot::Variant &) const;
+    void drop(uint64_t handle);
+private:
+    godot::CharString engine_string_;
+    static GB_Status engine_access(void *, const GB_EngineRequest *, GB_Value *);
     static GB_OwnerHandle resolve_owner(void *host_context, GB_InstanceHandle instance);
     static void report_error(void *host_context, const GB_Diagnostic *diagnostic);
 
