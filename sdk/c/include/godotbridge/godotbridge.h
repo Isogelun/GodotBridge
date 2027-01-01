@@ -17,7 +17,7 @@ extern "C" {
 
 /* 主版本不符时拒绝加载；次版本只在结构尾部追加字段。 */
 #define GB_ABI_MAJOR 0
-#define GB_ABI_MINOR 4
+#define GB_ABI_MINOR 5
 
 #if defined(_WIN32)
 #  define GB_PLUGIN_EXPORT __declspec(dllexport)
@@ -75,7 +75,9 @@ typedef enum GB_ValueType {
     GB_TYPE_METHOD,
     GB_TYPE_VARIANT, /* owned engine result, borrowed argument. Release via GB_ENGINE_RELEASE */
     GB_TYPE_INSTANCE, /* script instance resolved to its live owner */
-    GB_TYPE_CLASS, GB_TYPE_UTILITY, GB_TYPE_ENUM
+    GB_TYPE_CLASS, GB_TYPE_UTILITY, GB_TYPE_ENUM,
+    /* 0.5 declaration defaults only. Live composite values still use GB_TYPE_VARIANT. */
+    GB_TYPE_EMPTY_ARRAY, GB_TYPE_EMPTY_DICTIONARY, GB_TYPE_NULL_RESOURCE
 } GB_ValueType;
 
 /*
@@ -113,7 +115,11 @@ typedef struct GB_Diagnostic {
  * Result strings are borrowed until the next engine call on this runtime. */
 typedef enum GB_EngineOp { GB_ENGINE_GET, GB_ENGINE_SET, GB_ENGINE_CALL, GB_ENGINE_GLOBAL,
     GB_ENGINE_CONSTRUCT, GB_ENGINE_INDEX, GB_ENGINE_ASSIGN, GB_ENGINE_OPERATOR,
-    GB_ENGINE_RELEASE, GB_ENGINE_STRINGIFY, GB_ENGINE_UTILITY, GB_ENGINE_CLONE } GB_EngineOp;
+    GB_ENGINE_RELEASE, GB_ENGINE_STRINGIFY, GB_ENGINE_UTILITY, GB_ENGINE_CLONE,
+    /* Optional 0.5 operations, no function table changes. Create one managed Callable
+     * for (instance, name) with a positive integer cookie in args[0]. Poll returns
+     * that cookie once after the last Godot copy dies, or nil if none are pending. */
+    GB_ENGINE_CALLBACK, GB_ENGINE_POLL_CALLBACK } GB_EngineOp;
 typedef struct GB_EngineRequest {
     GB_EngineOp op;
     GB_InstanceHandle instance;
@@ -161,17 +167,32 @@ typedef struct GB_MethodDecl {
 
 typedef enum GB_DeclarationKind {
     GB_DECLARATION_PROPERTY = 1,
-    GB_DECLARATION_METHOD = 2
+    GB_DECLARATION_METHOD = 2,
+    GB_DECLARATION_CLASS = 3,
+    GB_DECLARATION_SIGNAL = 4,
+    GB_DECLARATION_ERROR = 5
 } GB_DeclarationKind;
 
-/*
- * 两种声明并排存放而不是联合体，插件只填写与 kind 对应的那个成员，其余字节保持零值。
- * 宿主必须按 kind 读取 data.property 或 data.method；例如只有方法而没有导出属性的脚本
- * 只产生方法声明，它的类型名只在 data.method.type_name 中。
- */
+/* Only read the field selected by kind. Old producers supply just the 0.4 prefix. */
 typedef struct GB_DeclarationData {
     GB_PropertyDecl property; /* kind == GB_DECLARATION_PROPERTY */
     GB_MethodDecl method; /* kind == GB_DECLARATION_METHOD */
+    /* ABI 0.5. Names and parameter arrays are borrowed during the visitor call. */
+    struct {
+        GB_Str type_name;
+        GB_Str native_base;
+        GB_Str base_script;
+    } script_class;
+    struct {
+        GB_Str name;
+        const GB_Str *parameters;
+        uint32_t count;
+        int32_t line;
+    } signal;
+    struct {
+        GB_Str message;
+        int32_t line;
+    } error;
 } GB_DeclarationData;
 
 typedef struct GB_Declaration {

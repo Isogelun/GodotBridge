@@ -416,7 +416,8 @@ private:
 
 struct ClassInfo {
     std::string type_name;
-    int line = 0;
+    std::string native_base;
+    std::string base_script;
 };
 
 struct ScannedProperty {
@@ -433,12 +434,14 @@ struct ScannedMethod {
     std::string name;
     int parameter_count = -1;
     int line = 0;
+    std::vector<std::string> parameters;
 };
 
 struct ScanResult {
     std::unordered_map<std::string, ClassInfo> classes;
     std::vector<ScannedProperty> properties;
     std::vector<ScannedMethod> methods;
+    std::vector<ScannedMethod> signals;
     std::string returned;
     std::string error;
 };
@@ -575,32 +578,55 @@ std::string run(const char *data, size_t size, ScanResult &result)
         if (t.text == "local" && i + 4 < tokens.size() && tokens[i + 1].kind == Tok::Ident &&
             tokens[i + 2].is("=") && tokens[i + 3].is_ident("class") && tokens[i + 4].is("(") &&
             i + 5 < tokens.size() && tokens[i + 5].kind == Tok::String) {
-            result.classes[std::string(tokens[i + 1].text)] = ClassInfo{tokens[i + 5].value, tokens[i + 3].line};
+            auto &info = result.classes[std::string(tokens[i + 1].text)];
+            info.type_name = tokens[i + 5].value;
+            if (i + 7 < tokens.size() && tokens[i + 6].is(",")) {
+                if (tokens[i + 7].kind == Tok::String) {
+                    info.native_base = tokens[i + 7].value;
+                } else if (i + 10 < tokens.size() && tokens[i + 7].is_ident("require") &&
+                           tokens[i + 8].is("(") && tokens[i + 9].kind == Tok::String && tokens[i + 10].is(")")) {
+                    info.base_script = tokens[i + 9].value;
+                }
+            }
+            continue;
+        }
+        if (i + 6 < tokens.size() && tokens[i + 1].is(".") && tokens[i + 2].kind == Tok::Ident &&
+            tokens[i + 3].is("=") && tokens[i + 4].is_ident("signal") && tokens[i + 5].is("(") && class_of(t)) {
+            ScannedMethod signal;
+            signal.type_name = class_of(t)->type_name;
+            signal.name = tokens[i + 2].text;
+            signal.line = t.line;
+            size_t j = i + 6;
+            while (j < tokens.size() && tokens[j].kind == Tok::String) {
+                signal.parameters.push_back(tokens[j++].value);
+                if (j >= tokens.size() || !tokens[j].is(",")) break;
+                ++j;
+            }
+            if (j >= tokens.size() || !tokens[j].is(")")) return "Expected literal signal argument names";
+            result.signals.push_back(std::move(signal));
             continue;
         }
         /* Name.field = export(<literal>) */
         if (i + 6 < tokens.size() && tokens[i + 1].is(".") && tokens[i + 2].kind == Tok::Ident &&
             tokens[i + 3].is("=") && tokens[i + 4].is_ident("export") && tokens[i + 5].is("(")) {
-            size_t close = i + 6;
-            while (close < tokens.size() && !tokens[close].is(")")) {
-                ++close;
+            const auto *info = class_of(t);
+            if (!info) continue;
+            ScannedProperty property;
+            property.type_name = info->type_name;
+            property.name = tokens[i + 2].text;
+            property.line = tokens[i + 2].line;
+            const Token &value = tokens[i + 6];
+            const size_t close = i + (value.is("-") ? 8 : 7);
+            if (i + 9 < tokens.size() && tokens[i + 7].is("(") && tokens[i + 8].is(")") &&
+                tokens[i + 9].is(")") && (value.is_ident("Array") || value.is_ident("Dictionary"))) {
+                property.default_value.type = value.is_ident("Array") ? GB_TYPE_EMPTY_ARRAY : GB_TYPE_EMPTY_DICTIONARY;
+            } else if (i + 7 < tokens.size() && value.is_ident("Resource") && tokens[i + 7].is(")")) {
+                property.default_value.type = GB_TYPE_NULL_RESOURCE;
+            } else if (close >= tokens.size() || !tokens[close].is(")") ||
+                       !literal_value(tokens, i + 6, property.default_value, property.text)) {
+                continue;
             }
-            /* 字面量最多占两个词法单元，例如 -5。 */
-            if (close < tokens.size() && close - (i + 6) <= 2) {
-                if (ClassInfo *info = class_of(t)) {
-                    GB_Value value{};
-                    std::string text;
-                    if (literal_value(tokens, i + 6, value, text)) {
-                        ScannedProperty property;
-                        property.type_name = info->type_name;
-                        property.name = std::string(tokens[i + 2].text);
-                        property.default_value = value;
-                        property.text = std::move(text);
-                        property.line = tokens[i + 2].line;
-                        result.properties.push_back(std::move(property));
-                    }
-                }
-            }
+            result.properties.push_back(std::move(property));
             continue;
         }
         /* return Name */
@@ -621,25 +647,34 @@ GB_Status scan_source(const char *data, size_t size, GB_DeclarationVisitor visit
     ScanResult result;
     const std::string error = run(data, size, result);
     if (!error.empty()) {
+        GB_Declaration diagnostic{};
+        diagnostic.kind = GB_DECLARATION_ERROR;
+        diagnostic.data.error.message = {error.data(), error.size()};
+        visitor(user_data, &diagnostic);
         return GB_ERROR_INVALID_MODULE;
     }
 
-    std::string type_name;
-    if (!result.returned.empty()) {
-        const auto it = result.classes.find(result.returned);
-        if (it == result.classes.end()) {
-            return GB_OK;
-        }
-        type_name = it->second.type_name;
-    } else if (result.classes.size() == 1) {
-        type_name = result.classes.begin()->second.type_name;
-    } else {
-        return GB_OK;
-    }
+    auto it = result.classes.find(result.returned);
+    if (it == result.classes.end()) return GB_OK; // Plain require() module.
+    const auto &info = it->second;
+    const auto &type_name = info.type_name;
 
     const auto to_str = [](const std::string &text) {
         return GB_Str{text.data(), static_cast<uint64_t>(text.size())};
     };
+    GB_Declaration cls{};
+    cls.kind = GB_DECLARATION_CLASS;
+    cls.data.script_class = {to_str(type_name), to_str(info.native_base), to_str(info.base_script)};
+    if (visitor(user_data, &cls)) return GB_OK;
+    for (const auto &signal : result.signals) {
+        if (signal.type_name != type_name) continue;
+        std::vector<GB_Str> names;
+        for (const auto &name : signal.parameters) names.push_back(to_str(name));
+        GB_Declaration decl{};
+        decl.kind = GB_DECLARATION_SIGNAL;
+        decl.data.signal = {to_str(signal.name), names.data(), static_cast<uint32_t>(names.size()), signal.line};
+        if (visitor(user_data, &decl)) return GB_OK;
+    }
     for (const ScannedProperty &property : result.properties) {
         if (property.type_name != type_name) {
             continue;

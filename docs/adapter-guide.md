@@ -1,6 +1,6 @@
 # 开发一门新的脚本语言适配器
 
-[文档中心](README.md) · [ABI 0.4](adapters/abi.md) · [验收与排错](delivery.md) · [交付清单](adapters/checklist.md)
+[文档中心](README.md) · [ABI 0.5](adapters/abi.md) · [验收与排错](delivery.md) · [交付清单](adapters/checklist.md)
 
 **第一个目标**　让同一份新语言脚本挂到两个已有 Node 上。A 和 B 的生命值初始均为 100。调用 A 的 `receive_hit(50)` 后，A 返回 `unnamed:50`，B 仍为 100。这个目标不依赖跨语言继承、热重载或完整的 API 生成。
 
@@ -50,7 +50,7 @@ GB_LANGUAGE(BridgeXScript, "x", "Bridge X", "x")
   "display_name": "Bridge X",
   "script_type": "BridgeXScript",
   "extension": "x",
-  "abi": { "major": 0, "minor": 4 },
+  "abi": { "major": 0, "minor": 5 },
   "entry": "gb_plugin_init",
   "libraries": { "windows-x86_64": "bin/windows-x86_64/gb_lang_x.dll" },
   "capabilities": []
@@ -74,7 +74,7 @@ res://addons/godot_bridge/
 
 ## 4. 分开实现声明和执行
 
-**编辑器**　为 `scan_source` 实现只读分析。逐条调用声明访问器，按 `kind` 填写属性或方法。属性给出类型名、名称、默认值和行号，方法给出类型名、名称、显式参数数和行号。不能为了展示 Inspector 执行脚本中的顶层业务代码。用一个只有方法的脚本确认仍能取得类名。
+**编辑器**　为 `scan_source` 实现只读分析。按 `kind` 分别报告类、属性、方法、信号或诊断。属性给出类型名、名称、默认值和行号，方法给出类型名、名称、显式参数数和行号。扫描期间避免执行脚本顶层业务代码。分别测试空类、只有方法的类、普通模块和语法错误。
 
 **运行时**　`load_module` 读取模块，`create_instance` 接收已有 owner 和实例句柄。每个节点独立保存可变状态。通过 `has_method` 探测可选生命周期，再由 `invoke_declared` 按名称调用。实现 `get_property`、`set_property`，统一处理默认值和类型错误。不要自行再派发一遍 `_process`。
 

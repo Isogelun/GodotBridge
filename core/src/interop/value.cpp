@@ -63,6 +63,10 @@ GB_Status ValueArena::to_value(const godot::Variant &variant, GB_Value &out)
 godot::Variant ValueArena::to_variant(const GB_Value &value)
 {
     switch (value.type) {
+    case GB_TYPE_EMPTY_ARRAY:
+        return godot::Array();
+    case GB_TYPE_EMPTY_DICTIONARY:
+        return godot::Dictionary();
     case GB_TYPE_VECTOR2:
         return godot::Vector2(static_cast<real_t>(value.data.vector2.x), static_cast<real_t>(value.data.vector2.y));
     case GB_TYPE_BOOL:
@@ -83,6 +87,12 @@ godot::Variant ValueArena::to_variant(const GB_Value &value)
 GDExtensionVariantType ValueArena::variant_type(const GB_Value &value)
 {
     switch (value.type) {
+    case GB_TYPE_EMPTY_ARRAY:
+        return GDEXTENSION_VARIANT_TYPE_ARRAY;
+    case GB_TYPE_EMPTY_DICTIONARY:
+        return GDEXTENSION_VARIANT_TYPE_DICTIONARY;
+    case GB_TYPE_NULL_RESOURCE:
+        return GDEXTENSION_VARIANT_TYPE_OBJECT;
     case GB_TYPE_BOOL:
         return GDEXTENSION_VARIANT_TYPE_BOOL;
     case GB_TYPE_INT:

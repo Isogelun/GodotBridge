@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -30,15 +31,26 @@ def check_virtuals(api_path):
         print(f"{base}: {len(required)} required overrides covered")
 
 
-def run(godot, project, *args, marker=None, expected=()):
+def run(godot, project, *args, marker=None, expected=(), breakpoint=None):
     print("Godot", *args, flush=True)
+    env = os.environ.copy()
+    env.pop("GB_LUA_BREAKPOINTS", None)
+    if breakpoint:
+        env["GB_LUA_BREAKPOINTS"] = breakpoint
     result = subprocess.run([godot, "--headless", "--path", project, *args],
+                            env=env, input="locals\nstack\nstep\ncontinue\n" if breakpoint else None,
                             cwd=project, timeout=90, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
     print(result.stdout, flush=True)
     result.check_returncode()
     if marker and marker not in result.stdout:
         raise RuntimeError(f"Missing {marker}")
+    if breakpoint:
+        for token in ("[Lua] " + breakpoint, "damage = 50", "stack traceback:", "in method 'take_damage'"):
+            if token not in result.stdout:
+                raise RuntimeError(f"Missing debugger output {token}")
+        if result.stdout.count("[Lua] res://scripts/Character.lua:") != 2:
+            raise RuntimeError("Lua single-step failed")
     errors = [line for line in result.stdout.splitlines() if "ERROR:" in line or "WARNING:" in line]
     for message in expected:
         if not errors or message not in errors.pop(0):
@@ -67,6 +79,15 @@ def prepare(project, core, lua):
     shutil.copy2(HERE / "runtime.gd", project)
     shutil.copy2(ROOT / "tests/fixtures/lua/Api.lua", project / "scripts")
     shutil.copy2(ROOT / "tests/fixtures/lua/Checked.lua", project / "scripts")
+    scripts = project / "scripts"
+    shutil.copy2(ROOT / "tests/fixtures/lua/Components.lua", scripts)
+    for name, source in {
+        "Empty": 'local Empty = class("Empty")\nreturn Empty',
+        "waves": 'return { spawn = Vector2(42, 23) }',
+        "cycle": 'return require("scripts.cycle")',
+        "Derived": 'local Derived = class("Derived", require("scripts.Components"))\nreturn Derived',
+    }.items():
+        (scripts / (name + ".lua")).write_text(source, encoding="utf-8")
 
 
 def initialize(project, godot, use_import):
@@ -89,21 +110,26 @@ def initialize(project, godot, use_import):
 
 def check_solution(project, godot, expected):
     solution = project / "GodotBridge Lua Example.slnx"
-    vcxproj = project / ".godotbridge/ide/GodotBridge.vcxproj"
+    projects = list(project.glob("*.GodotBridge.csproj"))
+    if len(projects) != 1:
+        raise RuntimeError(f"Expected one SDK-style GodotBridge project, got {projects}")
+    csproj = projects[0]
     reference = ET.parse(solution).find("Project")
-    if reference is None or project / reference.attrib["Path"] != vcxproj:
+    if reference is None or (project / reference.attrib["Path"]).resolve() != csproj.resolve():
         raise RuntimeError("Generated solution does not reference the game project")
-    xml = ET.parse(vcxproj)
-    if reference.attrib["Id"] != xml.findtext(".//{*}ProjectGuid").strip("{}"):
-        raise RuntimeError("Inconsistent solution and project identifiers")
-    items = xml.findall(".//{*}None")
-    files = {(vcxproj.parent / item.attrib["Include"]).resolve() for item in items}
-    if len(files) != len(items):
-        raise RuntimeError("Duplicate file in generated Visual Studio project")
+    xml = ET.parse(csproj)
+    if xml.find("./Import[@Sdk='Microsoft.NET.Sdk']") is None or xml.findtext(".//TargetFramework") != "net8.0":
+        raise RuntimeError("Generated project is not an SDK-style project")
+    if xml.findtext(".//{*}EnableDefaultItems") != "false":
+        raise RuntimeError("Generated project must explicitly control its workspace files")
+    patterns = xml.find("./ItemGroup/None").attrib["Include"].split(";")
+    files = {path for pattern in patterns for path in project.glob(pattern)}
+    if "**/*.cs" not in patterns or "**/*.lua" not in patterns or xml.find(".//Compile") is not None:
+        raise RuntimeError("Expected C# and Lua workspace globs without compilation")
     if not all(project / path in files for path in expected):
-        raise RuntimeError(f"Missing game files in {vcxproj}: {files}")
-    if Path(xml.findtext(".//{*}LocalDebuggerCommand")).resolve() != godot.resolve():
-        raise RuntimeError("Generated debugger command does not point to Godot")
+        raise RuntimeError(f"Missing game files in {csproj}: {files}")
+    if Path(xml.findtext(".//{*}RunCommand")).resolve() != godot.resolve():
+        raise RuntimeError("Generated run command does not point to Godot")
     print("SOLUTION_PASS", *expected)
 
 
@@ -119,10 +145,13 @@ def test(project, godot, core, lua, use_import=False):
         with config.open("a", encoding="utf-8") as settings:
             settings.write('\n[godotbridge]\nsolution_format="both"\n')
     language = project / "addons/godot_bridge/languages/lua"
-    run(godot, project, "--quit-after", "30", marker="LUA_BASIC_PASS")
+    lines = (project / "scripts/Character.lua").read_text(encoding="utf-8").splitlines()
+    line = lines.index("    self.health = self.health - damage") + 1
+    run(godot, project, "--quit-after", "30", marker="LUA_BASIC_PASS", breakpoint=f"res://scripts/Character.lua:{line}")
     script = ("--script", "res://runtime.gd", "--")
     run(godot, project, *script, "variants", marker="VARIANTS_PASS")
     run(godot, project, *script, "movement", marker="MOVEMENT_PASS")
+    run(godot, project, *script, "components", marker="COMPONENTS_PASS")
     run(godot, project, *script, "lifecycle", marker="INTEGRATION_PASS")
     run(godot, project, *script, "diagnostics", marker="INTEGRATION_PASS",
         expected=("expected integer", "outside int32 range", "intentional failure"))
@@ -153,8 +182,8 @@ def test(project, godot, core, lua, use_import=False):
     run(godot, project, "--editor", "res://Main.tscn", "--", "create", marker="CREATE_PASS 4 scripts")
     if sys.platform == "win32":
         check_solution(project, godot, ["new_script.lua", "my-player 2.lua", "custom_script.lua"])
-        if r".godotbridge\ide\GodotBridge.vcxproj" not in legacy.read_text(encoding="utf-8"):
-            raise RuntimeError("Missing Visual Studio 2022 project reference")
+        if r"GodotBridge Lua Example.GodotBridge.csproj" not in legacy.read_text(encoding="utf-8"):
+            raise RuntimeError("Missing SDK-style Visual Studio 2022 project reference")
         legacy.write_bytes(b"existing solution")
         modern = project / "GodotBridge Lua Example.slnx"
         modern.write_bytes(b"<Solution />")

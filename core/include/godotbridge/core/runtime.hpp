@@ -13,9 +13,11 @@
 #include <godot_cpp/variant/string_name.hpp>
 
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace godot {
 class Object;
@@ -28,15 +30,21 @@ namespace gb::core {
 class BridgeScript;
 class ScriptInstanceBase;
 
-/* 静态扫描得到的一条导出属性。text 保存字符串默认值，default_value.data.string 指向它。 */
+// A Callable can be freed off the main thread or after the plugin has shut down.
+// Its destructor only publishes a cookie, never a VM call or a plugin pointer.
+struct CallbackReleases {
+    std::mutex mutex;
+    std::vector<int64_t> pending;
+};
+
 struct PropertyDecl {
     godot::String name;
-    GB_Value default_value{};
-    std::string text;
+    godot::Variant initial;
+    GDExtensionVariantType declared_type{};
     int line = 0;
 
-    godot::Variant default_variant() const { return ValueArena::to_variant(default_value); }
-    GDExtensionVariantType type() const { return ValueArena::variant_type(default_value); }
+    godot::Variant default_variant() const { return initial.duplicate(true); }
+    GDExtensionVariantType type() const { return declared_type; }
 };
 
 /* 静态扫描得到的一条公开方法。parameter_count 为 -1 表示未知。 */
@@ -44,11 +52,17 @@ struct MethodDecl {
     godot::String name;
     int parameter_count = -1;
     int line = 0;
+    std::vector<godot::String> parameters;
 };
 
 /* 脚本源码的公开声明，编辑器占位实例和运行时实例共用。 */
 struct Declarations {
     godot::String type_name;
+    godot::String native_base = "Node";
+    godot::String base_script;
+    godot::String error;
+    int error_line = 0;
+    std::vector<MethodDecl> signals;
     std::vector<PropertyDecl> properties;
     std::vector<MethodDecl> methods;
 
@@ -157,8 +171,9 @@ public:
     GB_Status get_property(void *object, const godot::String &name, GB_Value &out) const;
     GB_Status set_property(void *object, const godot::String &name, const GB_Value &value) const;
     GB_Status has_method(void *object, const godot::String &name) const;
-    /* 每帧由 Godot 通过语言的 _frame 调用一次。插件没有提供 tick 时什么都不做。 */
-    void tick() const;
+    /* 每帧清理引擎包装的回调，再推进插件的可选 tick。 */
+    void tick();
+    void watch_wrapped_connections(GB_InstanceHandle handle) { wrapped_connections_.insert(handle); }
     /* 当前持有的模块引用总数，实例和脚本都释放后回到 0。 */
     uint64_t module_references() const;
     /* 脚本实例使用：通过插件创建和销毁语言对象。 */
@@ -170,6 +185,8 @@ public:
 
 private:
     std::unordered_map<uint64_t, godot::Variant> values_;
+    std::shared_ptr<CallbackReleases> callback_releases_ = std::make_shared<CallbackReleases>();
+    std::unordered_set<GB_InstanceHandle> wrapped_connections_;
     uint64_t next_value_ = 1;
 public:
     GB_Status encode(const godot::Variant &, GB_Value &, ValueArena &);

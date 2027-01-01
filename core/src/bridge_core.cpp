@@ -58,23 +58,8 @@ godot::Dictionary BridgeCore::get_stats()
 
 int64_t BridgeCore::get_instance_handle(godot::Object *node)
 {
-    if (node == nullptr) {
-        return 0;
-    }
-    const uint64_t id = node->get_instance_id();
-    const godot::ObjectID owner_id = godot::ObjectID(id);
-    for (const auto &runtime : PluginManager::get().runtimes()) {
-        GB_InstanceHandle found = InstanceTable::kInvalid;
-        runtime->instances.for_each_live([&found, owner_id](ScriptInstanceBase *instance) {
-            if (found == InstanceTable::kInvalid && instance->live() && instance->owner_id() == owner_id) {
-                found = instance->handle();
-            }
-        });
-        if (found != InstanceTable::kInvalid) {
-            return static_cast<int64_t>(found);
-        }
-    }
-    return 0;
+    auto *instance = BridgeScriptInstance::attached_to(node);
+    return instance ? static_cast<int64_t>(instance->handle()) : 0;
 }
 
 bool BridgeCore::is_instance_valid(const godot::String &language_id, int64_t handle)

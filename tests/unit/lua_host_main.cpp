@@ -53,6 +53,8 @@ struct ScannedMethod {
 };
 
 struct Scanned {
+    std::string type;
+    int error_line = 0;
     std::vector<ScannedProperty> properties;
     std::vector<ScannedMethod> methods;
 };
@@ -60,6 +62,12 @@ struct Scanned {
 int collect_declaration(void *user, const GB_Declaration *declaration)
 {
     auto &out = *static_cast<Scanned *>(user);
+    if (declaration->kind == GB_DECLARATION_CLASS) {
+        const auto &name = declaration->data.script_class.type_name;
+        out.type.assign(name.data, name.len);
+    } else if (declaration->kind == GB_DECLARATION_ERROR) {
+        out.error_line = declaration->data.error.line;
+    }
     if (declaration->kind == GB_DECLARATION_PROPERTY) {
         const GB_PropertyDecl &p = declaration->data.property;
         ScannedProperty property;
@@ -280,12 +288,12 @@ int main(int argc, char **argv)
     CHECK(api.abi_major == GB_ABI_MAJOR);
     CHECK(api.abi_minor == GB_ABI_MINOR);
     CHECK(api.struct_size == sizeof(GB_PluginApi));
-    CHECK(api.capabilities == 0);
+    CHECK(api.capabilities == GB_CAPABILITY_SIGNALS);
     CHECK(api.initialize != nullptr && api.shutdown != nullptr);
     CHECK(api.load_module != nullptr && api.release_module != nullptr);
     CHECK(api.create_instance != nullptr && api.destroy_instance != nullptr);
     CHECK(api.invoke_declared != nullptr && api.get_property != nullptr && api.set_property != nullptr);
-    CHECK(api.tick == nullptr);
+    CHECK(api.tick != nullptr);
     CHECK(api.scan_source != nullptr && api.has_method != nullptr && api.query_stats != nullptr);
 
     /* 只认识 ABI 0.1 表的宿主：按其容量写出，可选函数不会被写入。 */
@@ -362,7 +370,7 @@ int main(int argc, char **argv)
         CHECK(safe != nullptr && safe->parameters == 0);
         CHECK(find_scanned_method(scanned, "helper") == nullptr);
 
-        /* 只有方法、没有导出属性的脚本（新建脚本的模板）只产生方法声明，类型名由 data.method 携带。 */
+        /* 新建脚本的模板同时报告类和方法，方法声明也携带类型名。 */
         GB_ModuleDesc templated = desc;
         templated.type_key = GB_Str{"new_script", 10};
         templated.source_path = GB_Str{"res://new_script.lua", 20};
@@ -370,12 +378,27 @@ int main(int argc, char **argv)
         templated.source = str(template_text);
         Scanned templated_scanned;
         CHECK(api.scan_source(context, &templated, collect_declaration, &templated_scanned) == GB_OK);
+        CHECK(templated_scanned.type == "new_script");
         CHECK(templated_scanned.properties.size() == 0 && templated_scanned.methods.size() == 1);
         CHECK(templated_scanned.methods.size() == 1 && templated_scanned.methods[0].type_name == "new_script");
         CHECK(templated_scanned.methods.size() == 1 && templated_scanned.methods[0].name == "_ready" &&
               templated_scanned.methods[0].parameters == 0);
 
-        /* 未结束的字符串让扫描失败，宿主据此回退到运行期诊断。 */
+        const std::string empty = "local Empty = class('Empty')\nreturn Empty";
+        desc.source = str(empty);
+        Scanned no_members;
+        CHECK(api.scan_source(context, &desc, collect_declaration, &no_members) == GB_OK);
+        CHECK(no_members.type == "Empty" && no_members.methods.empty() && no_members.properties.empty());
+        const std::string malformed = "local Bad = class('Bad')\nfunction Bad:hit()\n self.hp = self.hp -\nend\nreturn Bad";
+        desc.source = str(malformed);
+        Scanned bad;
+        CHECK(api.scan_source(context, &desc, collect_declaration, &bad) == GB_ERROR_INVALID_MODULE);
+        CHECK(bad.error_line == 4 && bad.type.empty());
+        const std::string side_effect = "error('must not execute')\nreturn {}";
+        desc.source = str(side_effect);
+        CHECK(api.scan_source(context, &desc, collect_declaration, &bad) == GB_OK);
+        CHECK(bad.type.empty());
+
         GB_ModuleDesc unterminated = desc;
         unterminated.source = GB_Str{"local x = \"unterminated", 24};
         CHECK(api.scan_source(context, &unterminated, collect_declaration, &scanned) == GB_ERROR_INVALID_MODULE);

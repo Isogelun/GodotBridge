@@ -124,6 +124,23 @@ GB_Status LanguageRuntime::engine_access(void *ctx, const GB_EngineRequest *r, G
         return rt->encode(value, *out, arena);
     };
     Variant result;
+    if (r->op == GB_ENGINE_POLL_CALLBACK) {
+        auto &queue = *rt->callback_releases_;
+        std::lock_guard lock(queue.mutex);
+        if (!queue.pending.empty()) {
+            out->type = GB_TYPE_INT;
+            out->data.int_value = queue.pending.back();
+            queue.pending.pop_back();
+        }
+        return GB_OK;
+    }
+    if (r->op == GB_ENGINE_CALLBACK) {
+        if (n != 1 || args[0].get_type() != Variant::INT || int64_t(args[0]) <= 0 || key.empty())
+            return GB_ERROR_INVALID_ARGUMENT;
+        auto *instance = static_cast<BridgeScriptInstance *>(rt->instances.resolve(r->instance));
+        if (!instance || !instance->live() || !instance->owner()) return GB_ERROR_INVALID_INSTANCE;
+        return send(instance->callable(StringName(key.c_str()), rt->callback_releases_, int64_t(args[0])));
+    }
     if (rt->api_.abi_minor < 4) {
         if (r->op == GB_ENGINE_GLOBAL) {
             if (auto old = lookup(types, key); old && old->singleton) return send(true);
@@ -174,6 +191,14 @@ GB_Status LanguageRuntime::engine_access(void *ctx, const GB_EngineRequest *r, G
     if (r->singleton.len) {
         t = lookup(types, View(r->singleton.data, r->singleton.len));
         if (!t) return GB_ERROR_NOT_FOUND;
+        // Both self and node aliases decode to the same Object. Capture the target's
+        // current script generation even when another instance creates the Callable.
+        if (t->index == Variant::CALLABLE && n == 2 && args[0].get_type() == Variant::OBJECT &&
+            (r->op == GB_ENGINE_CONSTRUCT || (r->op == GB_ENGINE_CALL && key == "create")) &&
+            convert(args[1], "StringName")) {
+            if (auto *instance = BridgeScriptInstance::attached_to(args[0].get_validated_object()))
+                return send(instance->callable(args[1]));
+        }
         if (r->op == GB_ENGINE_CONSTRUCT) {
             if (t->index >= 0 && t->index < Variant::VARIANT_MAX) {
                 gdextension_interface::variant_construct(static_cast<GDExtensionVariantType>(t->index),
@@ -244,6 +269,9 @@ GB_Status LanguageRuntime::engine_access(void *ctx, const GB_EngineRequest *r, G
         if (m) break;
     }
     if (!m) {
+        if (owner && r->op == GB_ENGINE_GET && owner->has_signal(StringName(key.c_str()))) {
+            return send(Signal(owner, StringName(key.c_str())));
+        }
         if (target->get_type() == Variant::DICTIONARY) {
             if (r->op == GB_ENGINE_GET) {
                 result = target->get(String::utf8(key.c_str()), &valid);
@@ -291,6 +319,14 @@ GB_Status LanguageRuntime::engine_access(void *ctx, const GB_EngineRequest *r, G
         db.callp("class_call_static", ptrs.data(), n + 2, result, error);
     } else if (kind == 'm') {
         target->callp(name, ptrs.data(), n, result, error);
+        if (key == "connect" && error.error == GDEXTENSION_CALL_OK && result.get_type() == Variant::INT &&
+            int64_t(result) == OK && (target->get_type() == Variant::SIGNAL || target->get_type() == Variant::OBJECT)) {
+            const bool direct = target->get_type() == Variant::SIGNAL;
+            const Signal source = direct ? Signal(*target) : Signal(target->get_validated_object(), args[0]);
+            const Callable callback = args[direct ? 0 : 1];
+            if (auto *instance = BridgeScriptInstance::attached_to(callback.get_object()))
+                instance->track_connection(source, callback);
+        }
     } else return GB_ERROR_INVALID_ARGUMENT;
     return error.error == GDEXTENSION_CALL_OK ? send(result) : GB_ERROR_INVALID_ARGUMENT;
 }

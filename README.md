@@ -11,7 +11,7 @@
 | 在游戏里使用 Lua | [部署并运行示例](docs/guides/lua-quick-start.md) | 输出 `LUA_BASIC_PASS`，两个角色生命值为 50 和 100 |
 | 第一次贡献适配器 | [构建独立宿主](docs/guides/build.md#先跑独立宿主) → [最小插件练习](docs/adapters/first-plugin.md) | 不启动 Godot 就能验证函数表和实例隔离 |
 | 给新语言接入编辑器和节点 | [实操教程](docs/adapter-guide.md) → [验收指南](docs/delivery.md) | 检查注册、保存重开、双向调用和释放 |
-| 维护核心与引擎绑定 | [当前架构图](docs/reference/lua-runtime.md#运行架构) · [ABI 0.4](docs/adapters/abi.md) · [引擎 API](docs/reference/engine-api.md) | 核对接口边界和三项 CTest |
+| 维护核心与引擎绑定 | [当前架构图](docs/reference/lua-runtime.md#运行架构) · [ABI 0.5](docs/adapters/abi.md) · [引擎 API](docs/reference/engine-api.md) | 核对接口边界和三项 CTest |
 | 评估后续语言 | [Lua 复盘与引用](docs/adapters/lua-case-study.md) · [多语言设计总览](docs/design/overview.md) | 区分已验证的行为和目标方案 |
 
 ## 代码在哪里

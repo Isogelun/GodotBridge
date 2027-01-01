@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -11,6 +12,7 @@
 #include <lauxlib.h>
 
 #include "runtime_bytes.h"
+#include "debugger.h"
 #include "source_scan.h"
 #include "value.h"
 
@@ -42,6 +44,8 @@ struct LuaPlugin {
     int find_method_ref = LUA_NOREF;
     int find_export_ref = LUA_NOREF;
     int set_value_ref = LUA_NOREF;
+    int active_instance = LUA_NOREF;
+    uint64_t managed_callbacks = 0;
     std::unordered_map<GB_ModuleHandle, LuaModule *> modules;
     GB_ModuleHandle next_module = 1;
     /* 当前持有的注册表引用数，用于核对释放是否配对。 */
@@ -192,6 +196,21 @@ int access_engine(lua_State *L)
     GB_Value args[64]{};
     request.argc = static_cast<uint32_t>(lua_gettop(L) - 3);
     if (request.argc > 64) return luaL_error(L, "too many engine arguments");
+    const std::string_view name(request.name.data, request.name.len);
+    if (request.op == GB_ENGINE_CALL && (name == "connect" || name == "disconnect" || name == "is_connected")) {
+        // Signal.connect(fn) and Object.connect(signal_name, fn) share the same per-instance wrapper.
+        const int index = lua_isfunction(L, 4) ? 4 : 5;
+        if (lua_isfunction(L, index)) {
+            if (plugin->active_instance == LUA_NOREF) return luaL_error(L, "callback requires a live script instance");
+            lua_rawgeti(L, LUA_REGISTRYINDEX, plugin->runtime_ref);
+            lua_getfield(L, -1, "callable");
+            lua_rawgeti(L, LUA_REGISTRYINDEX, plugin->active_instance);
+            lua_pushvalue(L, index);
+            lua_call(L, 2, 1);
+            lua_replace(L, index);
+            lua_pop(L, 1);
+        }
+    }
     for (uint32_t i = 0; i < request.argc; ++i) {
         if (gb::lua::read_value(L, static_cast<int>(i) + 4, args[i]) != GB_OK)
             return luaL_error(L, "unsupported argument for %s", request.name.data);
@@ -200,6 +219,10 @@ int access_engine(lua_State *L)
     GB_Value value{};
     if (!plugin->host.engine_access) return 0;
     const auto status = plugin->host.engine_access(plugin->host.host_context, &request, &value);
+    if (request.op == GB_ENGINE_CALLBACK) {
+        if (status == GB_ERROR_NOT_FOUND || status == GB_ERROR_INVALID_ARGUMENT) return 0; // older Core
+        if (status == GB_OK) ++plugin->managed_callbacks;
+    }
     if (status == GB_ERROR_NOT_FOUND && (request.op == GB_ENGINE_GET || request.op == GB_ENGINE_GLOBAL ||
         request.op == GB_ENGINE_INDEX)) return 0;
     if (status != GB_OK) return luaL_error(L, "Godot API %s failed (status %d)", request.name.data, int(status));
@@ -216,6 +239,32 @@ int access_engine(lua_State *L)
     return 2;
 }
 
+// Drain on the VM thread, never synchronously from a Godot Callable destructor.
+// One-shot signals and external Callable copies can expire outside of Lua GC.
+void collect_callbacks(LuaPlugin *plugin, lua_State *L)
+{
+    if (!plugin->managed_callbacks) return;
+    GB_EngineRequest poll{};
+    poll.op = GB_ENGINE_POLL_CALLBACK;
+    poll.name = {"", 0};
+    GB_Value cookie{};
+    while (plugin->managed_callbacks && plugin->host.engine_access(plugin->host.host_context, &poll, &cookie) == GB_OK &&
+           cookie.type == GB_TYPE_INT) {
+        --plugin->managed_callbacks;
+        lua_rawgeti(L, LUA_REGISTRYINDEX, plugin->runtime_ref);
+        lua_getfield(L, -1, "release_callback");
+        lua_pushinteger(L, cookie.data.int_value);
+        if (lua_pcall(L, 1, 0, 0) != LUA_OK) lua_pop(L, 1);
+        lua_pop(L, 1);
+    }
+}
+
+void tick(void *context)
+{
+    auto *plugin = static_cast<LuaPlugin *>(context);
+    if (plugin) collect_callbacks(plugin, plugin->L);
+}
+
 int release_variant(lua_State *L)
 {
     auto *plugin = static_cast<LuaPlugin *>(lua_touserdata(L, lua_upvalueindex(1)));
@@ -230,6 +279,7 @@ int release_variant(lua_State *L)
         r.builtin = &value;
         r.name = {"", 0};
         plugin->host.engine_access(plugin->host.host_context, &r, &unused);
+        collect_callbacks(plugin, L);
     }
     return 0;
 }
@@ -255,7 +305,7 @@ GB_Status initialize(const GB_HostApi *host, void **out_context)
     }
     lua_State *L = plugin->L;
 
-    /* 只打开脚本需要的基础库。require 由后续的跨语言基类支持接管，暂不提供 package。 */
+    /* require 由运行时通过 Godot FileAccess 提供。 */
     const luaL_Reg libraries[] = {
         {"_G", luaopen_base},         {"coroutine", luaopen_coroutine}, {"string", luaopen_string},
         {"table", luaopen_table},     {"math", luaopen_math},           {"utf8", luaopen_utf8},
@@ -304,6 +354,7 @@ GB_Status initialize(const GB_HostApi *host, void **out_context)
         return status;
     }
 
+    gb::lua::install_debugger(L);
     *out_context = plugin;
     return GB_OK;
 }
@@ -320,6 +371,7 @@ void shutdown(void *context)
     if (plugin == nullptr) {
         return;
     }
+    plugin->managed_callbacks = 0;
     for (auto &entry : plugin->modules) {
         free_module(plugin, entry.second);
     }
@@ -348,20 +400,11 @@ int compile_module(LuaPlugin *plugin, const GB_ModuleDesc *desc, const std::stri
         return status;
     }
 
-    /* 栈：函数。随后压入环境及其元表，环境缺少的键回退到全局表。 */
-    lua_createtable(L, 0, 2);
-    lua_createtable(L, 0, 1);
     lua_rawgeti(L, LUA_REGISTRYINDEX, plugin->runtime_ref);
-    lua_getfield(L, -1, "global");
+    lua_getfield(L, -1, "environment");
     lua_remove(L, -2);
-    lua_setfield(L, -2, "__index");
-    lua_setmetatable(L, -2);
-    lua_rawgeti(L, LUA_REGISTRYINDEX, plugin->runtime_ref);
-    lua_getfield(L, -1, "class");
-    lua_setfield(L, -3, "class");
-    lua_getfield(L, -1, "export");
-    lua_setfield(L, -3, "export");
-    lua_pop(L, 1);
+    const int env_status = lua_pcall(L, 0, 1, 0);
+    if (env_status != LUA_OK) return env_status;
 
     /* 栈：函数，环境。环境作为 chunk 的 _ENV 上值；脚本不引用全局时没有该上值，由调用方清理。 */
     lua_setupvalue(L, -2, 1);
@@ -493,22 +536,36 @@ void destroy_instance(void *context, void *object)
     }
 }
 
-/* 静态扫描：只读取源码文本，不编译也不执行脚本，供宿主在编辑器中生成占位实例。 */
+/* The editor may validate on a worker thread. Never touch the gameplay VM here. */
 GB_Status scan_source(void *context, const GB_ModuleDesc *desc, GB_DeclarationVisitor visitor, void *user_data)
 {
     if (context == nullptr || desc == nullptr || visitor == nullptr) {
         return GB_ERROR_INVALID_ARGUMENT;
     }
     const std::string source = to_string(desc->source);
+    const std::string path = to_string(desc->source_path);
+    lua_State *parser = luaL_newstate();
+    if (!parser) return GB_ERROR_GENERIC;
+    const int status = luaL_loadbufferx(parser, source.data(), source.size(), ("@" + path).c_str(), "t");
+    if (status != LUA_OK) {
+        const auto message = take_message(parser);
+        GB_Declaration diagnostic{};
+        diagnostic.kind = GB_DECLARATION_ERROR;
+        diagnostic.data.error = {to_str(message), locate_line(message, path)};
+        visitor(user_data, &diagnostic);
+        lua_close(parser);
+        return GB_ERROR_INVALID_MODULE;
+    }
+    lua_close(parser);
     return gb::lua::scan_source(source.data(), source.size(), visitor, user_data);
 }
 
 /* 在栈顶压入实例所属类链上定义的方法。栈顶不是函数时返回 false 并还原栈。 */
-bool push_method(lua_State *L, LuaPlugin *plugin, LuaModule *module, GB_Str name)
+bool push_method(lua_State *L, LuaPlugin *plugin, LuaObject *object, GB_Str name)
 {
     const int top = lua_gettop(L);
     lua_rawgeti(L, LUA_REGISTRYINDEX, plugin->find_method_ref);
-    lua_rawgeti(L, LUA_REGISTRYINDEX, module->class_ref);
+    lua_rawgeti(L, LUA_REGISTRYINDEX, object->instance_ref);
     push_name(L, name);
     const bool found = lua_pcall(L, 2, 1, 0) == LUA_OK && lua_isfunction(L, -1);
     if (!found) {
@@ -525,7 +582,7 @@ GB_Status has_method(void *context, void *object, GB_Str name)
     }
     auto *lua_object = static_cast<LuaObject *>(object);
     const int top = lua_gettop(plugin->L);
-    const bool found = push_method(plugin->L, plugin, lua_object->module, name);
+    const bool found = push_method(plugin->L, plugin, lua_object, name);
     lua_settop(plugin->L, top);
     return found ? GB_OK : GB_ERROR_NOT_FOUND;
 }
@@ -556,6 +613,22 @@ bool push_export(lua_State *L, LuaPlugin *plugin, LuaModule *module, GB_Str name
     return lua_pcall(L, 2, 2, 0) == LUA_OK;
 }
 
+// Properties and method arguments borrow their handles. Lua userdata owns a separate reference.
+GB_Status push_borrowed(LuaPlugin *plugin, const GB_Value &value)
+{
+    GB_Value input = value;
+    if (value.type == GB_TYPE_VARIANT) {
+        GB_EngineRequest copy{};
+        copy.op = GB_ENGINE_CLONE;
+        copy.name = {"", 0};
+        copy.builtin = &value;
+        if (!plugin->host.engine_access ||
+            plugin->host.engine_access(plugin->host.host_context, &copy, &input) != GB_OK)
+            return GB_ERROR_INVALID_INSTANCE;
+    }
+    return gb::lua::push_value(plugin->L, input);
+}
+
 GB_Status invoke_declared(void *context, void *object, const GB_InvokeRequest *request, GB_Value *out_ret)
 {
     auto *plugin = static_cast<LuaPlugin *>(context);
@@ -569,34 +642,31 @@ GB_Status invoke_declared(void *context, void *object, const GB_InvokeRequest *r
     Location location{module->type_key, module->source_path, to_string(request->method)};
 
     /* 从实例所属的类开始查找声明层，不从其他派生类重新查找。 */
-    if (!push_method(L, plugin, module, request->method)) {
+    if (!push_method(L, plugin, lua_object, request->method)) {
         return GB_ERROR_NOT_FOUND;
+    }
+    if (request->argc > static_cast<uint32_t>(std::numeric_limits<int>::max() - 2) ||
+        !lua_checkstack(L, static_cast<int>(request->argc) + 2)) {
+        lua_settop(L, top);
+        return GB_ERROR_OVERFLOW;
     }
     lua_rawgeti(L, LUA_REGISTRYINDEX, lua_object->instance_ref);
     for (uint32_t i = 0; i < request->argc; ++i) {
-        GB_Value input = request->args[i];
-        if (input.type == GB_TYPE_VARIANT) {
-            GB_EngineRequest copy{};
-            copy.op = GB_ENGINE_CLONE;
-            copy.name = {"", 0};
-            copy.builtin = &request->args[i];
-            if (!plugin->host.engine_access ||
-                plugin->host.engine_access(plugin->host.host_context, &copy, &input) != GB_OK) {
-                lua_settop(L, top);
-                return GB_ERROR_INVALID_INSTANCE;
-            }
-        }
-        const GB_Status status = gb::lua::push_value(L, input);
+        const GB_Status status = push_borrowed(plugin, request->args[i]);
         if (status != GB_OK) {
             lua_settop(L, top);
             return status;
         }
     }
 
+    // A signal may synchronously enter a different script on this same Lua state.
+    const int previous = plugin->active_instance;
+    plugin->active_instance = lua_object->instance_ref;
     const int call_status = lua_pcall(L, static_cast<int>(request->argc) + 1, 1, 0);
+    plugin->active_instance = previous;
     if (call_status != LUA_OK) {
         const std::string message = describe_error(L);
-        report(plugin, location, message, locate_line(message, module->source_path));
+        report(plugin, location, message, locate_line(message, location.source));
         lua_settop(L, top);
         return GB_ERROR_SCRIPT_EXCEPTION;
     }
@@ -652,6 +722,10 @@ bool accepts_property_kind(lua_State *L, int default_index, const GB_Value &valu
         return value.type == GB_TYPE_BOOL;
     case LUA_TSTRING:
         return value.type == GB_TYPE_STRING;
+    case LUA_TUSERDATA:
+        return value.type == GB_TYPE_VARIANT;
+    case LUA_TTABLE: // Nullable Resource marker, validated by runtime.set_value.
+        return value.type == GB_TYPE_VARIANT || value.type == GB_TYPE_NIL;
     default:
         return false;
     }
@@ -685,7 +759,7 @@ GB_Status set_property(void *context, void *object, GB_Str name, const GB_Value 
     if (integer_value && value->type == GB_TYPE_FLOAT) {
         lua_pushinteger(L, static_cast<lua_Integer>(value->data.float_value));
     } else {
-        const GB_Status status = gb::lua::push_value(L, *value);
+        const GB_Status status = push_borrowed(plugin, *value);
         if (status != GB_OK) {
             lua_settop(L, top);
             return status;
@@ -723,8 +797,7 @@ extern "C" GB_PLUGIN_EXPORT GB_Status gb_plugin_init(const GB_HostApi *host, GB_
     api.abi_major = GB_ABI_MAJOR;
     api.abi_minor = GB_ABI_MINOR;
     api.struct_size = sizeof(GB_PluginApi);
-    /* 首批只实现基础能力，跨语言继承、super、信号和异步尚未验证。 */
-    api.capabilities = 0;
+    api.capabilities = GB_CAPABILITY_SIGNALS;
     api.initialize = initialize;
     api.shutdown = shutdown;
     api.load_module = load_module;
@@ -734,7 +807,7 @@ extern "C" GB_PLUGIN_EXPORT GB_Status gb_plugin_init(const GB_HostApi *host, GB_
     api.invoke_declared = invoke_declared;
     api.get_property = get_property;
     api.set_property = set_property;
-    api.tick = nullptr;
+    api.tick = tick;
     api.scan_source = scan_source;
     api.has_method = has_method;
     api.query_stats = query_stats;

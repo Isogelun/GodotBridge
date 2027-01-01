@@ -1,6 +1,8 @@
 #pragma once
 
 #include "runtime.hpp"
+#include <godot_cpp/variant/callable.hpp>
+#include <godot_cpp/variant/signal.hpp>
 
 #include <godot_cpp/classes/object.hpp>
 #include <godot_cpp/classes/ref.hpp>
@@ -45,6 +47,7 @@ public:
 
 private:
     std::vector<GDExtensionPropertyInfo> infos_;
+    PropertyInfoStrings resource_strings_{"Resource", "Resource"};
     std::vector<godot::StringName> names_;
     PropertyInfoStrings strings_;
 };
@@ -115,7 +118,13 @@ public:
     static const GDExtensionScriptInstanceInfo3 &info();
 
     ~BridgeScriptInstance() override;
+    static BridgeScriptInstance *attached_to(godot::Object *owner);
     void invalidate() override;
+    godot::Callable callable(const godot::StringName &method,
+        std::weak_ptr<CallbackReleases> releases = {}, int64_t cookie = 0) const;
+    void track_connection(const godot::Signal &source, const godot::Callable &callback);
+    size_t connection_count();
+    bool prune_wrapped_connections();
 
     bool set(const godot::StringName &name, const godot::Variant &value);
     bool get(const godot::StringName &name, godot::Variant &out) const;
@@ -132,6 +141,15 @@ private:
     godot::String owner_name() const;  /* 错误信息中使用的 owner 类名 */
 
     void *plugin_object_ = nullptr;
+    struct Connection {
+        godot::Signal signal;
+        godot::Callable callback;
+        bool wrapped;
+        bool connected() const;
+    };
+    std::vector<Connection> connections_;
+    // Deferred calls can outlive both the instance and its language runtime.
+    std::shared_ptr<GB_InstanceHandle> generation_;
     bool has_notification_method_ = false;
 };
 
@@ -147,7 +165,7 @@ public:
 private:
     BridgePlaceholderInstance(LanguageRuntime *runtime, const godot::Ref<BridgeScript> &script, godot::Object *owner);
 
-    godot::Dictionary values_;
+    mutable godot::Dictionary values_;
 };
 
 /* ScriptInstanceInfo3 回调的统一入口，T 为具体实例类型。 */

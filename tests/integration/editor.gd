@@ -45,6 +45,21 @@ func _test() -> void:
 	var a := scene.get_node("CharacterA")
 	var b := scene.get_node("CharacterB")
 	if args.has("save"):
+		var component := Node2D.new()
+		component.name = "Component"
+		component.set_script(load("res://scripts/Components.lua"))
+		var fields := component.get_property_list()
+		if not fields.any(func(p): return p.name == "asset" and p.hint == PROPERTY_HINT_RESOURCE_TYPE):
+			push_error("Missing resource picker")
+		if not component.has_signal("damaged"):
+			push_error("Missing editor signal")
+		component.set("items", [4, 5])
+		component.set("config", {"wave": 9})
+		component.set("asset", Gradient.new())
+		var packed := PackedScene.new()
+		if packed.pack(component) != OK or ResourceSaver.save(packed, "res://Component.tscn") != OK:
+			push_error("Composite scene save failed")
+		component.free()
 		a.set_script(null)
 		a.set_script(load("res://scripts/Character.lua"))
 		EditorInterface.edit_node(a)
@@ -62,6 +77,10 @@ func _test() -> void:
 		if EditorInterface.save_scene() != OK:
 			push_error("A2 save failed")
 			return
+	var saved_component: Node = load("res://Component.tscn").instantiate()
+	if saved_component.get("items") != [4, 5] or saved_component.get("config") != {"wave": 9} or not saved_component.get("asset") is Gradient:
+		push_error("Composite Inspector values did not survive save/reopen")
+	saved_component.free()
 	var stats: Dictionary = BridgeCore.get_stats().languages.lua
 	if a.get("health") != 73 or a.get("title") != "勇者" or b.get("health") != 100 or b.get("title") != "unnamed":
 		push_error("A2 unexpected values: %s" % [[a.get("health"), a.get("title"), b.get("health"), b.get("title")]])

@@ -1,4 +1,4 @@
-# ABI 0.4 实现参考
+# ABI 0.5 实现参考
 
 [适配教程](../adapter-guide.md) · [最小插件](first-plugin.md) · [SDK 原始声明](../../sdk/c/include/godotbridge/godotbridge.h)
 
@@ -25,7 +25,19 @@
 | `scan_source` | Core 可用文件名作为类型名，但缺少成员声明，Inspector 体验不完整 |
 | `has_method` | 需要验证方法探测与自动回调。不要用执行用户函数的方式探测 |
 | `query_stats` | 宿主无法读取插件自己的实例、模块和 VM 引用计数，需补充独立观测方式 |
-| `tick` | 仅用于推进运行时待办任务。Lua 当前为空，节点生命周期由引擎驱动 |
+| `tick` | Lua 在主线程处理已释放的回调，节点生命周期由引擎驱动 |
+
+## 0.5 声明协议
+
+访问器按 `kind` 读取对应成员。0.4 的属性和方法字段保留原有偏移，Core 仍能从这些字段获取旧插件的类型名。0.5 在 `GB_DeclarationData` 末尾追加三类数据。
+
+| 声明 | 字段与用途 |
+|---|---|
+| `GB_DECLARATION_CLASS` | `script_class` 提供类型名、原生基类、可选父脚本。无成员的类也要上报 |
+| `GB_DECLARATION_SIGNAL` | `signal` 提供名称、参数名数组、数量和声明行。Lua 参数在编辑器中显示为 Variant |
+| `GB_DECLARATION_ERROR` | `error` 提供本次扫描的错误消息和行号。扫描返回 `GB_ERROR_INVALID_MODULE`，避免读取其他调用留下的错误 |
+
+Lua 使用独立状态编译检查文本，然后提取公开声明。普通数据模块扫描成功后没有类声明，资源可读，节点无法实例化。扫描器以 `GB_TYPE_EMPTY_ARRAY`、`GB_TYPE_EMPTY_DICTIONARY`、`GB_TYPE_NULL_RESOURCE` 表示复合默认值。容器按实例复制，Resource 保留赋入时的引用。读写方法参数和属性时，复杂值均通过 `GB_TYPE_VARIANT` 传递。
 
 ## 宿主提供的服务
 
@@ -33,14 +45,22 @@
 - `report_error` 接收 `GB_Diagnostic`。尽量填写语言、路径、类名、方法、位置和消息。`GB_ERROR_NOT_FOUND` 允许引擎继续处理缺失方法。脚本异常先上报，再返回 `GB_ERROR_SCRIPT_EXCEPTION`，Godot 脚本调用侧通常获得空值。
 - `engine_access` 接收 `GB_EngineRequest`。常规请求主线程执行，参数最多 64 个。按操作选择实例、命名目标或内置值。实现会检查 `name.data`，无名称的操作也应传有效的空字符串地址。详见[引擎分派实现](../../core/src/interop/engine.cpp)。
 
+### 匿名回调的释放
+
+ABI 0.5 的 `engine_access` 增加两个可选操作，函数表和结构布局保持不变。
+
+- `GB_ENGINE_CALLBACK` 接收实例句柄、方法名和一个正整数标识（`args[0]`），返回由插件持有的 Callable 句柄。每次成功构造增加一次保留计数。复制同一个 Godot Callable 不增加这项计数。
+- `GB_ENGINE_POLL_CALLBACK` 每次返回一个已释放的标识，没有待处理项时返回 nil。最后一份 Godot 副本销毁时，Core 仅将标识放入队列。Lua 在主线程的 `tick` 和 Variant 回收时取出标识，计数归零后移除闭包引用。失效实例的通知可以丢弃。标识在同一 VM 中不复用。
+- 更新项目时请同时替换两个 DLL。遇到没有这两个操作的旧 0.5 Core，Lua 仍可构造普通实例回调，闭包会保留到实例卸载。
+
 ## 数据所有权
 
 | 数据 | 何时有效 | 插件应怎样处理 |
 |---|---|---|
 | `GB_Str` 和声明访问器参数 | 默认只借用到当前调用或访问器结束 | 按 UTF-8 字节长度复制，包含零字节也不能截断。返回字符串不要指向栈上临时对象 |
 | `engine_access` 返回的字符串 | 同一运行时下一次引擎请求前 | 立即复制进目标语言字符串 |
-| 方法参数中的 `GB_TYPE_VARIANT` | 外层调用结束后 Core 会丢弃临时句柄 | 若要留存，先请求 `GB_ENGINE_CLONE`，使用完毕 `GB_ENGINE_RELEASE`。句柄克隆不保证容器深复制 |
+| 方法参数和属性赋值中的 `GB_TYPE_VARIANT` | 外层调用结束后 Core 会丢弃临时句柄 | 若要留存，先请求 `GB_ENGINE_CLONE`，使用完毕 `GB_ENGINE_RELEASE`。句柄克隆不保证容器深复制 |
 | `GB_TYPE_INSTANCE` | 对应脚本实例还存活时 | 由 Core 解析为 owner，卸下脚本后不得复用 |
 | 私有语言对象 | 从创建成功到销毁 | 由分配它的模块释放，不能跨 DLL 共享 STL 对象、异常或 VM 内部指针的布局 |
 
-特别注意[实例属性路径](../../core/src/script/script_instance.cpp)使用 `ValueArena` 转换，[方法调用路径](../../core/src/interop/engine.cpp)则可把复杂 Variant 编码成句柄。复杂值方法往返成功不代表 Inspector 支持同类型导出。检查示例见 [Lua 调用入口](../../languages/lua/native/plugin.cpp)和[值转换](../../languages/lua/native/value.cpp)。
+[实例属性与方法](../../core/src/script/script_instance.cpp)共用[句柄编码与解码](../../core/src/interop/engine.cpp)。Inspector 还需要匹配的静态声明和属性提示。[Lua 调用入口](../../languages/lua/native/plugin.cpp)与[值转换](../../languages/lua/native/value.cpp)展示了借用和释放流程。

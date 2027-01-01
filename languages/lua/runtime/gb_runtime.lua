@@ -8,13 +8,14 @@
 local runtime = {}
 local engine, variant = ...
 local GET, SET, CALL, GLOBAL, NEW, INDEX, ASSIGN, OP = 0, 1, 2, 3, 4, 5, 6, 7
-local STRINGIFY, UTILITY = 9, 10
+local STRINGIFY, UTILITY, CALLBACK = 9, 10, 12
 local function invoke(...)
     local _, value = engine(...)
     return value
 end
 
 local class_proxy
+local class_names = setmetatable({}, { __mode = "k" })
 local function member(target, receiver, name)
     if type(name) ~= "string" then return invoke(INDEX, target, "", name) end
     local kind, value = engine(GET, target, name)
@@ -51,7 +52,9 @@ end
 
 class_proxy = function(key)
     local function create(...) return invoke(NEW, key, "", ...) end
-    return setmetatable({}, {
+    local proxy = {}
+    class_names[proxy] = key
+    return setmetatable(proxy, {
         __call = function(_, ...) return create(...) end,
         __index = function(proxy, name)
             if name == "new" then return create end
@@ -68,20 +71,104 @@ local function resolve(key)
     return value
 end
 
+local constants = { PI = math.pi, TAU = 2 * math.pi, INF = math.huge, NAN = 0/0 }
+-- Cookies are unique across the VM, including detached and recycled instances.
+-- Only the instance owns its callbacks. The reverse index must not keep it alive.
+local callback_owners = setmetatable({}, { __mode = "v" })
+local next_callback = 0
+function runtime.release_callback(id)
+    local callbacks = callback_owners[id]
+    if not callbacks then return end
+    local entry = callbacks[id]
+    entry.refs = entry.refs - 1
+    if entry.refs == 0 then
+        callbacks[entry.fn], callbacks[entry.name], callbacks[id] = nil, nil, nil
+        callback_owners[id] = nil
+    end
+end
+
+local function callable(self, fn)
+    local mt = getmetatable(self)
+    assert(mt and mt.instance and type(fn) == "function", "expected a script instance and function")
+    local callbacks = mt.callbacks
+    local entry = callbacks[fn]
+    if not entry then
+        next_callback = next_callback + 1
+        entry = { id = next_callback, name = "@callback_" .. next_callback, fn = fn, refs = 0 }
+        callbacks[fn], callbacks[entry.id] = entry, entry
+        callbacks[entry.name] = function(_, ...) return fn(...) end
+        callback_owners[entry.id] = callbacks
+    end
+    -- Reserve before allocating userdata: GC can finalize another wrapper for fn.
+    entry.refs = entry.refs + 1
+    local ok, value = pcall(invoke, CALLBACK, mt.instance, entry.name, entry.id)
+    if not ok then
+        runtime.release_callback(entry.id)
+        error(value, 2)
+    end
+    -- Older 0.5 hosts keep the original per-instance lifetime.
+    return value or invoke(NEW, "Callable", "", self, entry.name)
+end
+runtime.callable = callable
+
 function runtime.global(env, key)
     if _G[key] ~= nil or type(key) ~= "string" then return _G[key] end
+    if constants[key] then return constants[key] end
     local value
     if key == "Godot" then
         value = setmetatable({
+            callable = callable,
+            load = function(path, ...) return invoke(CALL, "ResourceLoader", "load", path, ...) end,
             get = function(v, k) return invoke(INDEX, v, "", k) end,
             set = function(v, k, x) engine(ASSIGN, v, "", k, x) end,
             op = function(op, ...) return invoke(OP, nil, op, ...) end
-        }, {__index = function(_, name) return resolve(name) end})
+        }, {__index = function(_, name) return constants[name] or resolve(name) end})
     else
         value = resolve(key)
     end
     rawset(env, key, value)
     return value
+end
+
+-- One cache per VM. Only project text modules can be loaded, including from a PCK.
+local modules, loading = {}, {}
+local function require_project(name)
+    assert(type(name) == "string" and name ~= "", "expected a Lua module name")
+    local path
+    if name:sub(1, 6) == "res://" then
+        path = name:sub(7)
+    else
+        path = name:gsub("%.", "/") .. ".lua"
+    end
+    if path:sub(-4) ~= ".lua" or path:find("[:\\%z]") or path:find("//", 1, true)
+        or path:sub(1,1) == "/" or path:find("..", 1, true) or ("/"..path):find("/./", 1, true) then
+        error("invalid Lua module path: " .. name, 2)
+    end
+    path = "res://" .. path
+    if modules[path] ~= nil then return modules[path] end
+    if loading[path] then error("circular require: " .. path, 2) end
+    loading[path] = true
+    local ok, result = pcall(function()
+        local file = invoke(CALL, "FileAccess", "open", path, 1)
+        if not file then error("cannot open " .. path) end
+        local source = file.get_as_text()
+        file.close()
+        local chunk = assert(load(source, "@" .. path, "t", runtime.environment()))
+        return chunk()
+    end)
+    loading[path] = nil
+    if not ok then error("require " .. path .. ": " .. tostring(result), 2) end
+    if result == nil then result = true end
+    modules[path] = result
+    return result
+end
+
+local SIGNAL, RESOURCE = {}, {}
+function runtime.environment()
+    return setmetatable({
+        class = runtime.class, export = runtime.export, require = require_project,
+        signal = function(...) return SIGNAL end,
+    }, { __index = runtime.global })
 end
 
 local EXPORT_MARKER = "__gb_export"
@@ -120,7 +207,7 @@ local function class_index(cls, name)
 end
 
 local function class_newindex(cls, name, value)
-    if type(value) == "table" and value[EXPORT_MARKER] then
+    if type(value) == "table" and rawget(value, EXPORT_MARKER) then
         rawget(cls, FIELD_EXPORTS)[name] = value.default
     else
         rawset(cls, name, value)
@@ -134,12 +221,21 @@ local function instance_index(self, name)
         return value
     end
     local declared = class_index(metatable._gbClass, name)
+    if rawequal(declared, RESOURCE) then return nil end
+    if rawequal(declared, SIGNAL) then return invoke(NEW, "Signal", "", self, invoke(NEW, "StringName", "", name)) end
     if declared ~= nil then return declared end
     return member(metatable.instance, self, name)
 end
 
 -- 返回值能否写入默认值为 default 的导出属性，以及默认值种类的名称。整数属性只接受整数。
 local function check_default(default, value)
+    if rawequal(default, RESOURCE) then
+        return value == nil or (type(value) == "userdata" and value.is_class("Resource")), "a Resource or nil"
+    end
+    if type(default) == "userdata" then
+        local function kind(v) return invoke(UTILITY, nil, "typeof", v) end
+        return type(value) == "userdata" and kind(value) == kind(default), "the declared Godot type"
+    end
     if type(default) == "number" then
         if math.type(default) == "integer" then
             return math.type(value) == "integer", "an integer"
@@ -171,6 +267,7 @@ function runtime.class(name, base)
     if type(name) ~= "string" then
         error("class: name must be a string", 2)
     end
+    if type(base) == "string" then base = nil end -- Native base is checked by Core.
     if base ~= nil and type(base) ~= "table" then
         error("class: base must be a class or nil", 2)
     end
@@ -183,6 +280,7 @@ function runtime.class(name, base)
 end
 
 function runtime.export(default)
+    if class_names[default] == "Resource" then default = RESOURCE end
     return { [EXPORT_MARKER] = true, default = default }
 end
 
@@ -192,8 +290,21 @@ function runtime.new_instance(cls, instance)
         __index = instance_index,
         __newindex = instance_newindex,
         _gbClass = cls,
+        callbacks = {},
         [FIELD_STORAGE] = {},
     }
+    local current = cls
+    while current do
+        for name, default in pairs(rawget(current, FIELD_EXPORTS)) do
+            if type(default) == "userdata" and rawequal(default, class_index(cls, name)) then
+                local kind = invoke(UTILITY, nil, "typeof", default)
+                if kind == resolve("TYPE_ARRAY") or kind == resolve("TYPE_DICTIONARY") then
+                    metatable[FIELD_STORAGE][name] = default.duplicate(true)
+                end
+            end
+        end
+        current = rawget(current, FIELD_BASE)
+    end
     return setmetatable({}, metatable)
 end
 
@@ -203,8 +314,9 @@ function runtime.find_export(cls, name)
 end
 
 -- 只把函数当作方法，导出属性不会被当作方法返回。
-function runtime.find_method(cls, name)
-    local value = find_member(cls, name)
+function runtime.find_method(self, name)
+    local mt = getmetatable(self)
+    local value = mt.callbacks[name] or find_member(mt._gbClass, name)
     if type(value) == "function" then
         return value
     end

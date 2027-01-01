@@ -50,6 +50,11 @@ godot::Dictionary property_dictionary(const PropertyDecl &property)
 {
     godot::Dictionary info = variant_info_dictionary(static_cast<godot::Variant::Type>(property.type()));
     info["name"] = property.name;
+    if (property.type() == GDEXTENSION_VARIANT_TYPE_OBJECT) {
+        info["class_name"] = godot::StringName("Resource");
+        info["hint"] = int64_t(godot::PROPERTY_HINT_RESOURCE_TYPE);
+        info["hint_string"] = "Resource";
+    }
     info["usage"] = static_cast<int64_t>(godot::PROPERTY_USAGE_DEFAULT | godot::PROPERTY_USAGE_SCRIPT_VARIABLE);
     return info;
 }
@@ -61,7 +66,8 @@ godot::Dictionary method_dictionary(const MethodDecl &method)
     godot::Array arguments;
     for (int i = 0; i < method.parameter_count; ++i) {
         godot::Dictionary argument = variant_info_dictionary(godot::Variant::NIL);
-        argument["name"] = "arg" + godot::String::num_int64(i);
+        argument["name"] = method.parameters.empty() ? "arg" + godot::String::num_int64(i) : method.parameters[i];
+        argument["usage"] = int64_t(godot::PROPERTY_USAGE_DEFAULT | godot::PROPERTY_USAGE_NIL_IS_VARIANT);
         arguments.push_back(argument);
     }
     info["args"] = arguments;
@@ -195,9 +201,11 @@ bool register_language_objects(LanguageRegistration &registration, godot::String
 
     BridgeLanguage *language = memnew(BridgeLanguage);
     language->bind(slot, nullptr);
-    godot::Ref<BridgeScriptLoader> loader = memnew(BridgeScriptLoader);
+    godot::Ref<BridgeScriptLoader> loader;
+    loader.instantiate();
     loader->bind(slot, nullptr);
-    godot::Ref<BridgeScriptSaver> saver = memnew(BridgeScriptSaver);
+    godot::Ref<BridgeScriptSaver> saver;
+    saver.instantiate();
     saver->bind(slot, nullptr);
 
     /* 4.8 的注册会检查重复的语言名、类型和扩展名，冲突时返回 ERR_ALREADY_EXISTS 且不注册。 */
@@ -326,6 +334,7 @@ bool BridgeScript::set_source(const godot::String &source, godot::String &error)
     source_code_ = source;
     load_error_ = godot::String();
     declarations_ = Declarations{};
+    base_script_.unref();
     valid_ = false;
 
     if (runtime_ == nullptr) {
@@ -343,14 +352,39 @@ bool BridgeScript::set_source(const godot::String &source, godot::String &error)
         return true;
     }
     if (status != GB_OK) {
-        error = runtime_->last_diagnostic().message.is_empty() ? godot::String(status_name(status))
-                                                               : runtime_->last_diagnostic().format();
+        error = scanned.error.is_empty() ? godot::String(status_name(status)) : scanned.error;
         load_error_ = error;
         return false;
     }
-    if (scanned.type_name.is_empty()) {
-        error = "The script " + quoted(path_) + " does not declare a script class, so it cannot be attached to a node.";
-        load_error_ = error;
+    if (!scanned.base_script.is_empty()) {
+        godot::String path = scanned.base_script;
+        if (!path.begins_with("res://")) path = "res://" + path.replace(".", "/") + "." + runtime_->extension();
+        if (path == path_ || path.contains("..") || path.contains("\\") ||
+            path.get_extension() != runtime_->extension()) {
+            error = load_error_ = "Invalid base script " + quoted(path);
+            return false;
+        }
+        godot::Ref<BridgeScript> base = godot::ResourceLoader::get_singleton()->load(path);
+        if (base.is_null() || !base->valid() || base->declarations().type_name.is_empty() ||
+            base.ptr() == this || base->_inherits_script(godot::Ref<godot::Script>(this))) {
+            error = load_error_ = "Invalid or cyclic base script " + quoted(path);
+            return false;
+        }
+        base_script_ = base;
+        const auto &parent = base->declarations();
+        scanned.native_base = parent.native_base;
+        const auto inherit = [](auto &members, const auto &base_members) {
+            for (const auto &entry : base_members) {
+                if (std::none_of(members.begin(), members.end(), [&](const auto &m) { return m.name == entry.name; }))
+                    members.push_back(entry);
+            }
+        };
+        inherit(scanned.properties, parent.properties);
+        inherit(scanned.methods, parent.methods);
+        inherit(scanned.signals, parent.signals);
+    }
+    if (scanned.native_base != "Node" && !godot::ClassDB::is_parent_class(scanned.native_base, "Node")) {
+        error = load_error_ = "Expected a native Node base, got " + quoted(scanned.native_base);
         return false;
     }
     declarations_ = std::move(scanned);
@@ -466,7 +500,7 @@ void BridgeScript::_placeholder_erased(void * /*p_placeholder*/) {}
 
 bool BridgeScript::_can_instantiate() const
 {
-    if (!valid_ || runtime_ == nullptr) {
+    if (!valid_ || runtime_ == nullptr || declarations_.type_name.is_empty()) {
         return false;
     }
     /* 普通脚本在编辑器中不运行游戏逻辑，编辑器会改为创建占位实例。 */
@@ -475,7 +509,7 @@ bool BridgeScript::_can_instantiate() const
 
 godot::Ref<godot::Script> BridgeScript::_get_base_script() const
 {
-    return godot::Ref<godot::Script>();
+    return base_script_;
 }
 
 godot::StringName BridgeScript::_get_global_name() const
@@ -483,14 +517,17 @@ godot::StringName BridgeScript::_get_global_name() const
     return godot::StringName();
 }
 
-bool BridgeScript::_inherits_script(const godot::Ref<godot::Script> & /*p_script*/) const
+bool BridgeScript::_inherits_script(const godot::Ref<godot::Script> &p_script) const
 {
+    for (auto base = base_script_; base.is_valid(); base = base->get_base_script()) {
+        if (base == p_script) return true;
+    }
     return false;
 }
 
 godot::StringName BridgeScript::_get_instance_base_type() const
 {
-    return "Node";
+    return declarations_.native_base;
 }
 
 void *BridgeScript::_instance_create(godot::Object *p_for_object) const
@@ -604,14 +641,17 @@ godot::ScriptLanguage *BridgeScript::_get_language() const
     return static_cast<godot::ScriptLanguage *>(language_for(slot_));
 }
 
-bool BridgeScript::_has_script_signal(const godot::StringName & /*p_signal*/) const
+bool BridgeScript::_has_script_signal(const godot::StringName &p_signal) const
 {
-    return false;
+    return std::any_of(declarations_.signals.begin(), declarations_.signals.end(),
+        [&](const auto &signal) { return signal.name == godot::String(p_signal); });
 }
 
 godot::TypedArray<godot::Dictionary> BridgeScript::_get_script_signal_list() const
 {
-    return godot::TypedArray<godot::Dictionary>();
+    godot::TypedArray<godot::Dictionary> result;
+    for (const auto &signal : declarations_.signals) result.push_back(method_dictionary(signal));
+    return result;
 }
 
 bool BridgeScript::_has_property_default_value(const godot::StringName &p_property) const
@@ -650,6 +690,9 @@ godot::TypedArray<godot::Dictionary> BridgeScript::_get_script_property_list() c
 
 int32_t BridgeScript::_get_member_line(const godot::StringName &p_member) const
 {
+    for (const auto &signal : declarations_.signals) {
+        if (signal.name == godot::String(p_member)) return signal.line;
+    }
     const PropertyDecl *property = find_property(p_member);
     if (property != nullptr) {
         return property->line;
@@ -817,11 +860,10 @@ godot::Dictionary BridgeLanguage::_validate(const godot::String &p_script, const
         Declarations declarations;
         const GB_Status status = runtime_->scan_source(p_path, p_script, declarations);
         if (status != GB_OK && status != GB_ERROR_CAPABILITY_MISSING) {
-            const Diagnostic &diagnostic = runtime_->last_diagnostic();
             godot::Dictionary error;
-            error["line"] = static_cast<int64_t>(diagnostic.line);
-            error["column"] = static_cast<int64_t>(diagnostic.column);
-            error["message"] = diagnostic.message.is_empty() ? godot::String(status_name(status)) : diagnostic.message;
+            error["line"] = static_cast<int64_t>(declarations.error_line);
+            error["column"] = int64_t(0);
+            error["message"] = declarations.error.is_empty() ? godot::String(status_name(status)) : declarations.error;
             errors.push_back(error);
             valid = false;
         }

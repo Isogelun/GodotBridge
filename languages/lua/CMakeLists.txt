@@ -24,6 +24,7 @@ set(GB_RUNTIME_BYTES_FILE ${CMAKE_CURRENT_BINARY_DIR}/gb_runtime_bytes.c)
 configure_file(native/runtime_bytes.c.in ${GB_RUNTIME_BYTES_FILE} @ONLY)
 
 add_library(gb_lang_lua SHARED
+    native/debugger.cpp
     native/plugin.cpp
     native/source_scan.cpp
     native/value.cpp

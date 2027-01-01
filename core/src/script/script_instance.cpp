@@ -4,20 +4,88 @@
 
 #include <godot_cpp/classes/global_constants.hpp>
 #include <godot_cpp/classes/node.hpp>
+#include <godot_cpp/classes/thread.hpp>
 #include <godot_cpp/core/error_macros.hpp>
+#include <godot_cpp/core/gdextension_interface_loader.hpp>
+#include <godot_cpp/variant/callable_custom.hpp>
 
+#include <algorithm>
 #include <vector>
 
 namespace gb::core {
 
 namespace {
 
+class InstanceCallable final : public godot::CallableCustom {
+    std::weak_ptr<GB_InstanceHandle> generation_;
+    godot::ObjectID owner_;
+    godot::StringName method_;
+    std::weak_ptr<CallbackReleases> releases_;
+    int64_t cookie_;
+
+    static bool equal(const CallableCustom *left, const CallableCustom *right)
+    {
+        auto &a = *static_cast<const InstanceCallable *>(left);
+        auto &b = *static_cast<const InstanceCallable *>(right);
+        return !a.generation_.owner_before(b.generation_) && !b.generation_.owner_before(a.generation_) &&
+               a.method_ == b.method_;
+    }
+    static bool less(const CallableCustom *left, const CallableCustom *right)
+    {
+        auto &a = *static_cast<const InstanceCallable *>(left);
+        auto &b = *static_cast<const InstanceCallable *>(right);
+        if (a.generation_.owner_before(b.generation_)) return true;
+        if (b.generation_.owner_before(a.generation_)) return false;
+        return a.method_ < b.method_;
+    }
+
+public:
+    InstanceCallable(const std::weak_ptr<GB_InstanceHandle> &generation, godot::ObjectID owner,
+        const godot::StringName &method, std::weak_ptr<CallbackReleases> releases, int64_t cookie) :
+        generation_(generation), owner_(owner), method_(method), releases_(std::move(releases)), cookie_(cookie) {}
+
+    ~InstanceCallable() override
+    {
+        if (cookie_ == 0) return;
+        if (auto queue = releases_.lock()) {
+            std::lock_guard lock(queue->mutex);
+            queue->pending.push_back(cookie_);
+        }
+    }
+
+    // The tracking list needs an equal key for disconnect, not an owning copy.
+    // Preserve the original generation even if a stale Callable is reconnected.
+    godot::Callable connection_key() const
+    {
+        return godot::Callable(memnew(InstanceCallable(generation_, owner_, method_, {}, 0)));
+    }
+
+    godot::ObjectID get_object() const override { return owner_; }
+    godot::String get_as_text() const override { return godot::String(method_); }
+    uint32_t hash() const override
+    {
+        return static_cast<uint32_t>(method_.hash()) ^ static_cast<uint32_t>(uint64_t(owner_));
+    }
+    CompareEqualFunc get_compare_equal_func() const override { return equal; }
+    CompareLessFunc get_compare_less_func() const override { return less; }
+    void call(const godot::Variant **args, int count, godot::Variant &ret, GDExtensionCallError &error) const override
+    {
+        error = {};
+        ret = godot::Variant();
+        // Godot reports an error for invalid queued targets before dispatch. A live
+        // node with an expired script accepts the call and safely does nothing.
+        if (!godot::Thread::is_main_thread() || generation_.expired() || !is_valid()) return;
+        godot::Variant target(godot::ObjectDB::get_instance(owner_));
+        target.callp(method_, args, count, ret, error);
+    }
+};
+
 godot::String quoted(const godot::String &text)
 {
     return "'" + text + "'";
 }
 
-/* class_name 和 hint_string 指向 strings 中的空字符串，strings 由调用方的缓存持有。 */
+/* class_name 和 hint_string 由调用方的缓存持有。 */
 GDExtensionPropertyInfo make_property_info(GDExtensionVariantType type, godot::StringName *name,
     PropertyInfoStrings &strings, uint32_t usage)
 {
@@ -43,8 +111,10 @@ void PropertyListCache::build(const Declarations &declarations)
     infos_.reserve(declarations.properties.size());
     for (const PropertyDecl &property : declarations.properties) {
         names_.push_back(godot::StringName(property.name));
-        infos_.push_back(make_property_info(property.type(), &names_.back(), strings_,
+        const bool resource = property.type() == GDEXTENSION_VARIANT_TYPE_OBJECT;
+        infos_.push_back(make_property_info(property.type(), &names_.back(), resource ? resource_strings_ : strings_,
             godot::PROPERTY_USAGE_DEFAULT | godot::PROPERTY_USAGE_SCRIPT_VARIABLE));
+        if (resource) infos_.back().hint = godot::PROPERTY_HINT_RESOURCE_TYPE;
     }
 }
 
@@ -167,6 +237,7 @@ BridgeScriptInstance::BridgeScriptInstance(LanguageRuntime *runtime, const godot
     /* 只有运行时实例占用实例表槽位并计入活动实例数。 */
     if (runtime_ != nullptr) {
         handle_ = runtime_->instances.allocate(this);
+        generation_ = std::make_shared<GB_InstanceHandle>(handle_);
         runtime_->instance_created();
     }
 }
@@ -190,9 +261,10 @@ void *BridgeScriptInstance::create(LanguageRuntime *runtime, const godot::Ref<Br
     if (owner == nullptr) {
         return fail("Cannot attach " + quoted(script->script_path()) + " to a null object.");
     }
-    if (godot::Object::cast_to<godot::Node>(owner) == nullptr) {
+    if (!script->valid() || script->declarations().type_name.is_empty() ||
+        !owner->is_class(script->_get_instance_base_type())) {
         return fail("Cannot attach " + quoted(script->script_path()) + " to an object of type " + quoted(owner->get_class()) +
-                    "; scripts in this language can only extend Node.");
+                    "; expected a script class extending " + script->declarations().native_base + ".");
     }
 
     auto *instance = new BridgeScriptInstance(runtime, script, owner);
@@ -255,10 +327,73 @@ BridgeScriptInstance::~BridgeScriptInstance()
     invalidate();
 }
 
+BridgeScriptInstance *BridgeScriptInstance::attached_to(godot::Object *owner)
+{
+    if (!owner) return nullptr;
+    for (const auto &runtime : PluginManager::get().runtimes()) {
+        if (!runtime->language_ptr() || runtime->stopping()) continue;
+        auto *instance = static_cast<ScriptInstanceBase *>(
+            godot::gdextension_interface::object_get_script_instance(owner->_owner, runtime->language_ptr()));
+        if (instance && instance->live() && !instance->is_placeholder())
+            return static_cast<BridgeScriptInstance *>(instance);
+    }
+    return nullptr;
+}
+
+godot::Callable BridgeScriptInstance::callable(const godot::StringName &method,
+    std::weak_ptr<CallbackReleases> releases, int64_t cookie) const
+{
+    return godot::Callable(memnew(InstanceCallable(generation_, owner_id_, method, std::move(releases), cookie)));
+}
+
+bool BridgeScriptInstance::Connection::connected() const
+{
+    auto *source = signal.get_object();
+    return source && source->has_signal(signal.get_name()) && signal.is_connected(callback);
+}
+
+size_t BridgeScriptInstance::connection_count()
+{
+    std::erase_if(connections_, [](const Connection &entry) { return !entry.connected(); });
+    return connections_.size();
+}
+
+void BridgeScriptInstance::track_connection(const godot::Signal &source, const godot::Callable &callback)
+{
+    connection_count();
+    for (const auto &entry : connections_) {
+        if (entry.signal == source && entry.callback == callback) return;
+    }
+    auto *custom = dynamic_cast<InstanceCallable *>(callback.get_custom());
+    const bool wrapped = !custom && callback.is_custom();
+    connections_.push_back({source, custom ? custom->connection_key() : callback, wrapped});
+    if (wrapped) runtime_->watch_wrapped_connections(handle_);
+}
+
+bool BridgeScriptInstance::prune_wrapped_connections()
+{
+    // Godot's bind/unbind wrappers do not expose the inner Callable. Retain the
+    // exact key only while connected, including when disconnected outside Lua.
+    bool remaining = false;
+    std::erase_if(connections_, [&](const Connection &entry) {
+        if (!entry.wrapped) return false;
+        if (!entry.connected()) return true;
+        remaining = true;
+        return false;
+    });
+    return remaining;
+}
+
 void BridgeScriptInstance::invalidate()
 {
     if (live_) {
         live_ = false;
+        generation_.reset();
+        for (auto &entry : connections_) {
+            // CONNECT_REFERENCE_COUNTED may have registered the same pair multiple times.
+            while (entry.connected()) entry.signal.disconnect(entry.callback);
+        }
+        connections_.clear();
         /* 实例失效即销毁插件对象；运行时关闭时也先销毁实例，之后插件才 shutdown。 */
         if (plugin_object_ != nullptr && runtime_ != nullptr && runtime_->loaded()) {
             runtime_->destroy_plugin_object(plugin_object_);
@@ -275,10 +410,12 @@ bool BridgeScriptInstance::set(const godot::StringName &name, const godot::Varia
     }
     ValueArena arena;
     GB_Value converted{};
-    if (arena.to_value(value, converted) != GB_OK) {
+    if (runtime_->encode(value, converted, arena) != GB_OK) {
         return false;
     }
-    return runtime_->set_property(plugin_object_, godot::String(name), converted) == GB_OK;
+    const auto status = runtime_->set_property(plugin_object_, godot::String(name), converted);
+    if (converted.type == GB_TYPE_VARIANT) runtime_->drop(converted.data.handle);
+    return status == GB_OK;
 }
 
 bool BridgeScriptInstance::get(const godot::StringName &name, godot::Variant &out) const
@@ -290,8 +427,7 @@ bool BridgeScriptInstance::get(const godot::StringName &name, godot::Variant &ou
     if (runtime_->get_property(plugin_object_, godot::String(name), value) != GB_OK) {
         return false;
     }
-    out = ValueArena::to_variant(value);
-    return true;
+    return runtime_->decode(value, out) == GB_OK;
 }
 
 bool BridgeScriptInstance::has_method(const godot::StringName &name) const
@@ -445,6 +581,8 @@ bool BridgePlaceholderInstance::get(const godot::StringName &name, godot::Varian
         return false;
     }
     out = decl->default_variant();
+    if (out.get_type() == godot::Variant::ARRAY || out.get_type() == godot::Variant::DICTIONARY)
+        values_[name] = out;
     return true;
 }
 

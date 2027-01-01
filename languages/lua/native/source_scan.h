@@ -16,8 +16,8 @@ namespace gb::lua {
  *   function Name:method(args)  /  function Name.method(args)
  *   return Name
  *
- * 只报告最终 return 的那个类；没有 return 且只声明了一个类时报告该类。
- * export 的默认值只支持整数字面量、浮点字面量、true/false 和字符串字面量。
+ * 只报告最终 return 的那个类。普通模块不产生类声明。
+ * 支持标量、空 Array/Dictionary、Resource 引用和 signal 参数名。
  */
 GB_Status scan_source(const char *data, size_t size, GB_DeclarationVisitor visitor, void *user_data);
 

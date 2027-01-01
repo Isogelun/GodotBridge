@@ -42,21 +42,13 @@ MyGame/
 
 在 Windows 上启用 GodotBridge 后，等待 Godot 完成文件扫描。插件默认在 `project.godot` 旁生成 `<项目名>.slnx`，用 Visual Studio 2026 打开即可。使用 Visual Studio 2022 时，选择 **项目 → 工具 → GodotBridge · 生成 Visual Studio 2022 (.sln)**，再打开同目录的 `.sln`。这两个菜单都可以随时手动生成文件。
 
-两种解决方案共用 `.godotbridge/ide/GodotBridge.vcxproj`。需要安装 Visual Studio 的“使用 C++ 的桌面开发”工作负载。选择 **GodotBridge** 为启动项目，使用 **Debug | x64** 或 **Release | x64**，按 **F5** 启动当前 Godot 可执行文件。工作目录为游戏项目根目录，参数为 `--path .`。示例会在输出 `LUA_BASIC_PASS` 后自动退出。
+两种解决方案都引用项目根目录的 `<项目名>.GodotBridge.csproj`。安装 Visual Studio 的 .NET 桌面开发工作负载及 .NET 8 SDK。缺少 SDK 解析器的 VS 2022 可使用本机 C# targets 和 .NET Framework 4.8 引用程序集。两条构建路径分别写入 `.godotbridge` 下的子目录。
 
-工具项目列出 Lua、GDScript、场景、文本资源和着色器。Godot 扫描到文件增删或重命名时会更新清单。调试插件原生代码时请部署带匹配 PDB 的 DLL，构建步骤见下文。Lua 源码断点需要单独接入 Lua 调试器。
-
-### 让新建脚本出现在已打开的解决方案中
-
-Windows 桌面编辑器启动、项目文件清单变化或手动生成时，插件会在后台通过 Windows PowerShell 5.1 运行同目录的 `sync_visual_studio.ps1`。它通过 Visual Studio 自动化接口检查正在打开的 GodotBridge 工具项目，仅补登记清单中已有、磁盘上存在、VS 尚未列出的文件。无需重新编译 DLL。更新插件后重开 Godot 项目一次。
-
-正在调试、项目有未保存的改动、同一版本的多个 VS 窗口或系统脚本策略都可能阻止同步。先保存项目并停止调试，再通过 **项目 → 工具** 选择对应的生成菜单。如果列表仍旧过期，或删除、重命名后有旧条目，请在 VS 重新加载 GodotBridge 项目。插件不会主动移除 VS 条目或关闭编辑器。
-
-仅需生成磁盘文件时，在 `project.godot` 的 `[godotbridge]` 段设置 `sync_visual_studio=false`。无头运行时始终跳过 IDE 自动化。
+工作区按磁盘目录收录 `.lua`、`.gd`、`.cs`、`.tscn`、`.tres`、`.gdshader` 和 `project.godot`。文件增删和重命名由项目系统的通配规则处理。旧版 `sync_visual_studio.ps1` 已停用。启动程序为生成解决方案时使用的 Godot，参数为 `--path .`。这里的 `.cs` 作为浏览项，C# 游戏代码的编译与运行仍需对应的语言环境。
 
 要改变自动生成格式，在 `project.godot` 的 `[godotbridge]` 段设置 `solution_format="sln"`（仅 VS 2022 格式）、`"both"`（两种格式）或 `"slnx"`（默认）。设置 `auto_generate_solution=false` 可切换到手动生成。手动选择格式会保留自动生成偏好。
 
-同名解决方案已由其他工具或开发者创建时，插件改用 `<项目名>.GodotBridge.slnx` 或 `<项目名>.GodotBridge.sln`。带有 GodotBridge 生成标记的文件会自动更新，个人调试设置可放在 `.vcxproj.user` 中。
+同名解决方案已由其他工具或开发者创建时，插件改用 `<项目名>.GodotBridge.slnx` 或 `<项目名>.GodotBridge.sln`。带有 GodotBridge 生成标记的文件会自动更新，个人调试设置可放在 `.csproj.user` 中。
 
 ## 创建并挂载 Lua 脚本
 
@@ -96,6 +88,62 @@ func _ready() -> void:
 ```
 
 Lua 脚本通过 `class("类名")` 声明类，通过 `export(默认值)` 声明导出属性。默认值决定属性类型，例如 `export(0)` 是整数、`export(0.0)` 是浮点数、`export("")` 是字符串。生命周期方法使用 `_ready()`、`_process(delta)` 等 Godot 方法名。
+
+## 模块、属性与信号
+
+ABI 0.5 需要配套的 Core、Lua DLL、`plugin.json` 和编辑器插件。更新时复制整个插件目录。静态扫描会编译检查语法，提取顶层声明。空类也能挂载。只返回数据或函数的模块可以用 `require` 加载。
+
+```lua
+-- res://scripts/waves.lua
+return { count = 3, spawn = Vector2(42, 23) }
+```
+
+```lua
+-- res://scripts/Tower.lua
+local waves = require("scripts.waves")
+local Tower = class("Tower", "Node2D")
+
+Tower.targets = export(Array())
+Tower.stats = export(Dictionary())
+Tower.icon = export(Resource)
+Tower.damaged = signal("damage", "target")
+
+function Tower:_ready()
+    self.position = waves.spawn
+    self.damaged.connect(function(amount, target)
+        Godot.print("damage ", amount, " on ", target)
+    end)
+    self.damaged.emit(3, self)
+end
+
+return Tower
+```
+
+- `require("scripts.waves")` 与 `require("res://scripts/waves.lua")` 共用一份 VM 缓存。模块在独立环境执行，循环依赖会报告路径，失败后可重试。返回表由调用者共享。修改模块后重新启动游戏以刷新缓存。
+- 每个实例有独立的数组和字典默认值。资源槽 `export(Resource)` 默认为空，Inspector 可指定 Resource。两个节点显式引用同一资源时共享该引用。需要独立资源时调用 `duplicate()`。
+- `class("Tower")` 默认继承 Node。Lua 子类可写成 `local Laser = class("Laser", require("scripts.Tower"))`。编辑器根据直接写在声明中的字符串或 `require` 提取基类。父类方法可通过 `require("scripts.Tower")._ready(self)` 调用。
+- 在实例方法中可直接传函数给 `connect`。若要提前断开，保存函数并传给 `disconnect`，或保存 `Godot.callable(self, fn)` 返回的 Callable。连接、待执行的延迟调用和外部保存的 Callable 都会让闭包保持可用。最后一份 Callable 释放后，Lua 可以回收闭包。若自行把函数或 Callable 保存在长期存活的表里，用完后记得清掉该字段。
+- 命名回调可以写成 `Callable(self, StringName("hit"))` 或 `Callable(self:get_node("."), "hit")`。创建时绑定目标节点当时的桥接脚本实例。卸载时桥接会断开登记的连接，已排队或手动保存的旧回调不会调用后来挂载的脚本。
+- `Godot.load("res://...")` 加载引擎资源，Lua 的 `load` 仍用于编译代码。可用 `PI`、`TAU`、`INF`、`NAN` 或相应的 `Godot.` 名称。类常量使用 `HashingContext.HASH_SHA256` 等限定名。
+
+## Lua 命令行调试
+
+在项目根目录用支持标准输入输出的终端启动游戏。环境变量 `GB_LUA_BREAKPOINTS` 接受分号分隔的 `res://路径:行号`。以下 PowerShell 示例在示例游戏的伤害计算处暂停并输出局部变量与调用栈。
+
+```powershell
+$env:GB_LUA_BREAKPOINTS = "res://scripts/Character.lua:14"
+try {
+    "locals`nstack`nstep`ncontinue" | & $godot --headless --path . 2>&1
+} finally {
+    Remove-Item Env:GB_LUA_BREAKPOINTS
+}
+```
+
+`$godot` 指向 Godot 可执行文件。调试器支持 `locals`、`stack`、`step`、`continue`、`detach`。局部变量显示标量值和复杂值的类型。输入结束时自动脱离。默认关闭调试钩子。Visual Studio 的图形断点需要单独的调试适配器。
+
+## 导出 Windows x86-64
+
+安装匹配的 Godot 4.8 导出模板，启用 GodotBridge，使用 Windows Desktop 预设并选择导出所有资源。插件在导出时写入语言清单，并将 Lua DLL 放在输出目录的 `addons/godot_bridge/languages/lua/bin/windows-x86_64/`。分发时保留 EXE、PCK、`gb_core.dll` 和整棵输出目录。检查通过 FileAccess 读取的额外数据是否被 `.gdignore` 或导出过滤器排除。
 
 ## 从源码重新构建 DLL
 

@@ -4,7 +4,7 @@
 
 > **当前实现**　引擎 API 表可供不同语言复用。本文中的 Lua 表达式展示一种绑定方式。
 
-GodotBridge ABI 0.4 使用同一份 Godot API JSON 生成类、继承链、属性、内置类型、方法、单例、信号、常量和工具函数的查询表。Core 通过 Godot Variant 完成构造、运算、索引和动态调用。Lua 持有复杂值的句柄，垃圾回收时通知 Core 释放。普通节点由场景管理，访问前检查存活状态。RefCounted 资源由 Variant 持有引用。只在主线程运行可信游戏脚本，开放的引擎方法具有宿主的文件和系统访问能力。
+GodotBridge ABI 0.5 使用同一份 Godot API JSON 生成类、继承链、属性、内置类型、方法、单例、信号、常量和工具函数的查询表。Core 通过 Godot Variant 完成构造、运算、索引和动态调用。Lua 持有复杂值的句柄，垃圾回收时通知 Core 释放。普通节点由场景管理，访问前检查存活状态。RefCounted 资源由 Variant 持有引用。只在主线程运行可信游戏脚本，开放的引擎方法具有宿主的文件和系统访问能力。
 
 ## 从节点到信号
 
@@ -29,7 +29,7 @@ end
 return Controller
 ```
 
-示例使用 Node3D 和名为 Target 的 Node3D 子节点。信号回调使用命名方法。断开时向 disconnect 传入相同 Callable。新建 Node 后应添加到场景或调用 queue_free。脚本解绑前应显式断开仍存活的信号源。任意 Lua 匿名函数不会自动转为 Callable。
+示例使用 Node3D 和名为 Target 的 Node3D 子节点。新建 Node 后应添加到场景或调用 queue_free。ABI 0.5 支持实例方法内的 `timer.timeout.connect(fn)` 和显式的 `Godot.callable(self, fn)`。提前断开时传入相同的函数或 Callable。通过桥接建立的实例回调在卸载时断开，已排队的回调检查原实例的生命周期。[模块、属性与信号示例](../guides/lua-quick-start.md#模块属性与信号)
 
 ## Lua 用法
 
@@ -50,7 +50,7 @@ return Player
 - self 可以用冒号调用方法。引擎返回的对象和值使用点调用，例如 self:get_tree().get_root()、v.normalized() 和 v.dot(v)。修改向量分量后请将副本写回节点。
 - Array、Dictionary 和 Packed 数组由引擎构造。数组索引从 0 开始，#a 读取大小。可用 Godot.get(d, key) 和 Godot.set(d, key, value) 处理与方法名冲突的字典键。普通 Lua 表不会自动转换为引擎容器。
 - 支持全局常量、类常量、枚举、静态方法和工具函数。使用 Godot.print、Godot.typeof 等明确选择引擎函数。布尔、数字和字符串默认转换为 Lua 原生值，不能直接在原生字符串上调用 Godot String 的成员。最多传入 64 个参数。
-- 可调用范围受引擎版本、编辑器与运行环境、类是否可实例化、方法和参数类型影响。生成清单保留原始类描述，分派表排除虚回调、直接释放、脚本替换和手工引用计数等接口。typed 容器仍由引擎检查元素。未实现任意复合值的 Inspector 导出和跨线程回调。
+- 可调用范围受引擎版本、编辑器与运行环境、类是否可实例化、方法和参数类型影响。生成清单保留原始类描述，分派表排除虚回调、直接释放、脚本替换和手工引用计数等接口。typed 容器仍由引擎检查元素。Inspector 支持标量、空数组、空字典和 Resource 引用。Lua 回调限主线程。
 
 ## 验证范围
 

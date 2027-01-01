@@ -2,13 +2,13 @@
 
 [文档中心](../README.md) · [验收指南](../delivery.md)
 
-> **当前实现**　本文解释 Lua 在 ABI 0.4 下的执行过程。开发新语言请从[实操教程](../adapter-guide.md)开始。
+> **当前实现**　本文解释 Lua 在 ABI 0.5 下的执行过程。开发新语言请从[实操教程](../adapter-guide.md)开始。
 
 [首页](../../README.md) · [适配器设计](../adapter-guide.md) · [Windows 构建与部署](../guides/build.md) · [验收指南](../delivery.md)
 
 第一阶段验证了一个核心选择。**让 Godot 管理节点和场景，让语言运行时管理脚本对象，由 Core 把两者绑定起来。** 我们用 Lua 在标准版 Godot 4.8 上跑通了创建脚本、挂载节点、编辑属性、保存场景、执行方法和释放实例的全过程。没有修改 Godot 引擎或官方 godot-cpp。
 
-当前基线为 Windows x86-64、标准版 Godot 4.8 Steam、Lua 5.4.8、[GodotBridge C ABI 0.4](../../sdk/c/include/godotbridge/godotbridge.h)。本文按工作区实现梳理。现有 Lua 适配器可以双向访问 Godot。第二门语言共存、跨语言继承、游戏导出和其他平台仍待验证。
+当前基线为 Windows x86-64、标准版 Godot 4.8 Steam、Lua 5.4.8、[GodotBridge C ABI 0.5](../../sdk/c/include/godotbridge/godotbridge.h)。本文按工作区实现梳理。现有 Lua 适配器可以双向访问 Godot。Windows x86-64 独立包已验证。第二门语言共存、跨语言继承和其他平台仍待验证。
 
 **给下一门语言的建议**　先复用脚本资源、占位实例、句柄表和引擎访问协议。将语法、反射、对象保活、异常处理与值转换留在适配器中。先让同一个 Godot 测试场景只换脚本就能通过，再验证多语言同场运行。可直接复制[新语言适配任务单](../adapters/checklist.md)。
 
@@ -123,7 +123,7 @@ flowchart TB
 - [脚本路径](../../core/src/reflection/script_path.cpp)读取 `godotbridge/script_roots`，未设置时默认 `res://`，排除根下的插件、依赖、模板和生成目录。示例使用 `scripts/`。
 - 图中展示的是 Lua 扫描成功与失败的分支。其他插件若缺少 `scan_source`，`set_source` 可使用文件名作为类型名，编辑器随之缺少导出声明。实现了扫描却没有返回可用类名时会拒绝挂载。两种情形应分别测试。
 - [BridgeScript](../../core/src/script/script_classes.cpp)维护脚本资源及模块引用。运行期首次需要模块时才执行加载，语言运行时按**路径和源码内容**复用模块。两个实例能共享类表。将可变数据放在类表或模块全局中仍可能造成串值，Lua 的每实例 `_gbStorage` 只隔离写进实例的状态。
-- 当前原生基类固定为 `Node`，可挂在 Node2D、Node3D 等子类。`_get_base_script()` 返回空，`_inherits_script()` 返回 false。Lua 的 `_gbBase` 查找只在 Lua 内部生效。
+- 默认原生基类为 `Node`，可通过 `class("Tower", "Node2D")` 指定 Node 子类。`class("Laser", require("scripts.Tower"))` 同时建立 Lua 查找链和 Godot 基类资源引用，子类同名成员优先。
 
 ### 双向调用
 
@@ -181,10 +181,10 @@ flowchart TB
 | 标识 | 生命周期和检查 | 下一门语言的复用规则 |
 |---|---|---|
 | Godot ObjectID | 节点的身份，换脚本时可能保持不变 | 访问前确认对象还存活，包装对象不能自行销毁场景节点 |
-| `GB_InstanceHandle` | [每个运行时的实例表](../../core/src/object/instance_table.cpp)将代次放在高 32 位，低 32 位为槽号加一 | 延迟回调保存语言 ID 和句柄并复查实例。A4 的保护由调用者执行，不能假设所有信号会自动断开 |
+| `GB_InstanceHandle` | [每个运行时的实例表](../../core/src/object/instance_table.cpp)将代次放在高 32 位，低 32 位为槽号加一 | Core 在实例失效时断开通过桥接登记的信号，实例 Callable 的弱引用阻止延迟回调命中新实例 |
 | `GB_TYPE_VARIANT` 句柄 | 每个运行时独立持有复杂值表，Lua 用 userdata 管理所持句柄 | 临时入参只借用，跨调用持有先 `GB_ENGINE_CLONE`，最后 `GB_ENGINE_RELEASE`。克隆句柄不保证深复制容器 |
 
-ABI 0.4 的常规方法参数中，nil、布尔、整数、浮点和字符串直接编码，向量等复杂值走句柄。引擎返回的字符串应在下一次引擎请求前复制。`Variants.lua` 验证命名 Callable 连接与显式断开、过期对象访问和 GC 后的值句柄归零。`callback_connections` 当前固定为零，无法证明 Godot 自身的信号已经断开。完整细节见[引擎访问规则](engine-api.md)。
+ABI 0.5 的常规方法参数中，nil、布尔、整数、浮点和字符串直接编码，向量等复杂值走句柄。引擎返回的字符串应在下一次引擎请求前复制。`Variants.lua` 验证命名 Callable 连接与显式断开、过期对象访问和 GC 后的值句柄归零。`callback_connections` 统计经桥接连接到活跃脚本实例的信号与 Callable 对。查询时检查引擎里的实际连接，排除已断开、已触发的一次性连接和已释放的信号源。完整细节见[引擎访问规则](engine-api.md)。
 
 ## 2. 哪些代码应复用
 
@@ -254,6 +254,10 @@ gb_core.dll       GDExtension、脚本资源、占位实例、句柄、值转换
 | 复杂值生命周期 | [Variants.lua](../../tests/fixtures/lua/Variants.lua)验证容器往返、命名信号回调只触发一次、子节点失效检测与回收后的句柄数 |
 | 构建与编辑器 | [生成器回归](../../tests/unit/engine_api.py)检查引擎描述变化。[集成驱动](../../tests/integration/run.py)还检查 Visual Studio 解决方案生成与已有文件保护 |
 
+### ABI 0.5 的验证范围
+
+[组件回归](../../tests/fixtures/lua/Components.lua)覆盖普通模块缓存、循环引用、数组与字典隔离、Resource 槽位、自定义信号、匿名函数及继承。[真实 Godot 测试](../../tests/integration/runtime.gd)检查计时器、节点别名、跨节点创建回调、延迟单次回调、外部持有的 Callable、绑定参数和已保存场景。连续三轮各创建并断开 1,000 个匿名回调，每轮通过 Lua 弱引用表检查闭包是否全部回收。[编辑器测试](../../tests/integration/editor.gd)检查信号、资源选择器和序列化。独立宿主检查 Lua 语法错误行号和空类。使用方式见[快速开始](../guides/lua-quick-start.md)。
+
 ### ABI 0.4 复测记录
 
 独立目录构建 Release，Windows x64、MSVC 19.52、Steam `4.8.stable.steam.6b1d9928d`。本轮默认 CTest 一次运行，`lua_adapter_basic`、`engine_api_generation`、`lua_godot_integration` 全部通过。见[复跑步骤](../adapters/checklist.md#复跑-lua-对照组)。
@@ -272,7 +276,7 @@ gb_core.dll       GDExtension、脚本资源、占位实例、句柄、值转换
 | 现象 | 已有处理 | 下一步设计 |
 |---|---|---|
 | 只有方法的脚本创建时崩溃 | Core 改为按声明种类读取类名。关闭模板时使用默认内容，扫描失败时保留脚本对象并报告错误 | 将只有属性、只有方法、没有成员、错误模板分别纳入每门语言的测试 |
-| 空类仍无法被识别 | 现有 ABI 只有属性与方法声明，暂时保留一个方法或导出属性 | 设计独立的类型声明，区分有效空类、普通模块和解析失败，验证新旧插件兼容性 |
+| 空类与普通模块 | ABI 0.5 通过独立的类声明识别空类，语法错误由独立 Lua 编译器报告。普通模块通过 `require` 使用 | 其他适配器应分别覆盖空类、普通模块和错误源码 |
 | 新语言可能错误获得 Lua 模板 | 当前模板、关键字与标识符清理仍在 Core 的脚本类中 | 将模板和命名规则交给各语言，Core 保留对话框、资源创建、错误处理与保存 |
 | 首次打开时语言列表可能缺少 Lua | 等扫描完成后重开项目，使扩展在对话框初始化前加载 | 把首次安装和再次打开分开验收，验证语言注册时机 |
 | 测试过早退出 | 等待场景、扫描和操作完成，保留超时和失败检查 | 单独保留原生导入压力测试，获得崩溃调用栈后再判定根因 |

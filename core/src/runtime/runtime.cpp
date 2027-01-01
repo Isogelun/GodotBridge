@@ -519,10 +519,33 @@ struct ScanCollector {
 int collect_declaration(void *user, const GB_Declaration *declaration)
 {
     auto &collector = *static_cast<ScanCollector *>(user);
-    /*
-     * GB_DeclarationData 同时容纳属性和方法两种结构，插件只填写与 kind 对应的那个。
-     * 只有方法而没有导出属性的脚本（例如新建脚本的模板）只产生方法声明，类型名在 data.method 中。
-     */
+    const auto copy = [](GB_Str value) {
+        return value.len ? godot::String::utf8(value.data, static_cast<int64_t>(value.len)) : godot::String();
+    };
+    auto &out = *collector.out;
+    if (declaration->kind == GB_DECLARATION_ERROR) {
+        out.error = copy(declaration->data.error.message);
+        out.error_line = declaration->data.error.line;
+        return 1;
+    }
+    if (declaration->kind == GB_DECLARATION_CLASS) {
+        const auto &cls = declaration->data.script_class;
+        out.type_name = copy(cls.type_name);
+        if (cls.native_base.len) out.native_base = copy(cls.native_base);
+        out.base_script = copy(cls.base_script);
+        collector.saw_type = true;
+        return 0;
+    }
+    if (declaration->kind == GB_DECLARATION_SIGNAL) {
+        const auto &source = declaration->data.signal;
+        auto &signal = out.signals.emplace_back();
+        signal.name = copy(source.name);
+        signal.line = source.line;
+        signal.parameter_count = source.count;
+        for (uint32_t i = 0; i < source.count; ++i) signal.parameters.push_back(copy(source.parameters[i]));
+        return 0;
+    }
+    // ABI 0.4 and earlier supplied the class name only on properties and methods.
     if (declaration->kind != GB_DECLARATION_PROPERTY && declaration->kind != GB_DECLARATION_METHOD) {
         return 0;
     }
@@ -538,12 +561,8 @@ int collect_declaration(void *user, const GB_Declaration *declaration)
         PropertyDecl property;
         property.name = godot::String::utf8(source.name.data, static_cast<int64_t>(source.name.len));
         property.line = source.line;
-        property.default_value = source.default_value;
-        if (property.default_value.type == GB_TYPE_STRING) {
-            /* 声明中的字符串只在回调期间有效，复制到属性记录中。 */
-            property.text.assign(source.default_value.data.string.data, static_cast<size_t>(source.default_value.data.string.len));
-            property.default_value.data.string = GB_Str{property.text.data(), static_cast<uint64_t>(property.text.size())};
-        }
+        property.initial = ValueArena::to_variant(source.default_value);
+        property.declared_type = ValueArena::variant_type(source.default_value);
         collector.out->properties.push_back(std::move(property));
         return 0;
     }
@@ -589,12 +608,6 @@ GB_Status LanguageRuntime::scan_source(const godot::String &path, const godot::S
             out.properties.erase(out.properties.begin() + static_cast<std::ptrdiff_t>(i));
         } else {
             ++i;
-        }
-    }
-    /* 扫描之后字符串默认值已经复制，修正可能因容器移动而失效的指针。 */
-    for (PropertyDecl &property : out.properties) {
-        if (property.default_value.type == GB_TYPE_STRING) {
-            property.default_value.data.string = GB_Str{property.text.data(), static_cast<uint64_t>(property.text.size())};
         }
     }
     return status;
@@ -687,13 +700,14 @@ GB_Status LanguageRuntime::has_method(void *object, const godot::String &name) c
     return api_.has_method(context_, object, arena.to_str(name));
 }
 
-void LanguageRuntime::tick() const
+void LanguageRuntime::tick()
 {
-    /* 插件可选的每帧回调；没有提供时什么都不做。 */
-    if (stopping_ || !loaded_ || !field_present(api_, api_.tick)) {
-        return;
-    }
-    api_.tick(context_);
+    if (stopping_ || !loaded_) return;
+    std::erase_if(wrapped_connections_, [&](GB_InstanceHandle handle) {
+        auto *instance = static_cast<BridgeScriptInstance *>(instances.resolve(handle));
+        return !instance || !instance->live() || !instance->prune_wrapped_connections();
+    });
+    if (field_present(api_, api_.tick)) api_.tick(context_);
 }
 
 uint64_t LanguageRuntime::module_references() const
@@ -790,8 +804,11 @@ godot::Dictionary LanguageRuntime::get_stats() const
     result["variant_handles"] = static_cast<int64_t>(values_.size());
     result["instances"] = live_instances_;
     result["script_instances"] = static_cast<uint64_t>(instances.live_count());
-    /* 此计数仅包含 Core 调度的回调，不包含 Godot 自身的 Signal 连接。 */
-    result["callback_connections"] = static_cast<uint64_t>(0);
+    uint64_t connections = 0;
+    instances.for_each_live([&](ScriptInstanceBase *instance) {
+        connections += static_cast<BridgeScriptInstance *>(instance)->connection_count();
+    });
+    result["callback_connections"] = connections;
     result["pending_tasks"] = pending_tasks_;
     result["modules"] = static_cast<uint64_t>(modules_.size());
     result["module_references"] = module_references();

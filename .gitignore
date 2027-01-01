@@ -3,5 +3,6 @@
 /examples/lua/.godotbridge/
 /examples/lua/GodotBridge Lua Example.sln
 /examples/lua/GodotBridge Lua Example.slnx
+/examples/lua/*.GodotBridge.csproj
 /examples/lua/addons/godot_bridge/bin/
 /examples/lua/addons/godot_bridge/languages/*/bin/

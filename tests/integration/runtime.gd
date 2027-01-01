@@ -19,11 +19,17 @@ func _run() -> void:
 			_variants()
 		"movement":
 			await _movement()
+		"components":
+			await _components()
 		"attached":
 			var scene: Node = load("res://Main.tscn").instantiate()
 			scene.set_script(null)
 			root.add_child(scene)
 			var child = scene.get_node("LuaChild")
+			var component: Node = load("res://Component.tscn").instantiate()
+			_check(component.get("items") == [4, 5] and component.get("config") == {"wave": 9}
+					and component.get("asset") is Gradient, "composite scene roundtrip")
+			component.free()
 			_check(child.get_script() is BridgeLuaScript and child.has_method(&"_ready")
 					and BridgeCore.get_instance_handle(child) != 0, "Lua instance missing after editor save")
 			scene.free()
@@ -45,6 +51,117 @@ func _run() -> void:
 	if failures == 0:
 		print("INTEGRATION_PASS")
 	quit(0 if failures == 0 else 1)
+
+
+func _components() -> void:
+	var script: Script = load("res://scripts/Components.lua")
+	var derived: Script = load("res://scripts/Derived.lua")
+	_check(derived.get_base_script() == script and derived.get_instance_base_type() == &"Node2D", "base class")
+	_check(not load("res://scripts/waves.lua").can_instantiate(), "plain module is attachable")
+	var a := Node2D.new()
+	var b := Node2D.new()
+	a.set_script(load("res://scripts/Empty.lua"))
+	_check(BridgeCore.get_instance_handle(a) != 0, "empty class failed")
+	a.set_script(script)
+	b.set_script(script)
+	var events := []
+	_check(a.has_signal("damaged") and script.get_script_signal_list()[0].args[0].name == "damage", "signal metadata")
+	a.connect("damaged", func(amount, target): events.append([amount, target]))
+	_check(a.call("probe") == true and events == [[3, a]], "custom signal or module loading")
+	_check(a.get("items") == [3] and b.get("items") == [], "shared array")
+	_check(a.get("config") == {"wave": 2} and b.get("config") == {}, "shared dictionary")
+	var asset := Gradient.new()
+	a.set("asset", asset)
+	_check(a.get("asset") == asset and b.get("asset") == null, "resource identity")
+	a.set("asset", null)
+	_check(a.get("asset") == null, "clear resource")
+	var timer := Timer.new()
+	a.call("watch", timer, 0)
+	timer.timeout.emit()
+	_check(a.get("hits") == 1 and _stats().callback_connections == 1, "real Timer callback")
+	a.call("unwatch", timer)
+	_check(_stats().callback_connections == 0 and timer.timeout.get_connections().is_empty(), "explicit disconnect")
+	a.call("watch", timer, CONNECT_ONE_SHOT)
+	timer.timeout.emit()
+	_check(a.get("hits") == 2 and _stats().callback_connections == 0, "one-shot count")
+	a.call("watch", timer, CONNECT_REFERENCE_COUNTED)
+	a.call("watch", timer, CONNECT_REFERENCE_COUNTED)
+	_check(_stats().callback_connections == 1, "reference-counted duplicate")
+	a.set_script(null)
+	_check(timer.timeout.get_connections().is_empty(), "reference-counted disconnect")
+	a.set_script(script)
+	a.call("watch_function", timer)
+	var stale: Callable = a.call("watch", timer, CONNECT_DEFERRED)
+	timer.timeout.emit()
+	_check(a.get("hits") == 10 and _stats().callback_connections == 2, "anonymous callback")
+	a.set_script(null)
+	_check(timer.timeout.get_connections().is_empty(), "connections survived detach")
+	a.set_script(derived)
+	stale.call()
+	timer.timeout.emit()
+	await process_frame
+	_check(a.get("hits") == 0 and _stats().callback_connections == 0, "deferred callback hit replacement")
+	a.call("watch", timer, 0)
+	timer.timeout.emit()
+	_check(a.get("hits") == 1, "inherited callback")
+	timer.free()
+	_check(_stats().callback_connections == 0, "freed source retained")
+	await _callback_lifetimes(a, b, script)
+	a.free()
+	b.free()
+	if failures == 0:
+		print("COMPONENTS_PASS")
+
+
+func _callback_lifetimes(a: Node, b: Node, script: Script) -> void:
+	var timer := Timer.new()
+	a.set_script(script)
+	var alias: Callable = a.call("watch_alias", timer)
+	var other: Callable = b.call("target_callback", a)
+	other.call()
+	_check(a.get("hits") == 1 and b.get("hits") == 0, "callback target identity")
+	timer.timeout.emit()
+	a.set_script(null)
+	a.set_script(script)
+	await process_frame
+	await process_frame
+	_check(a.get("hits") == 0 and timer.timeout.get_connections().is_empty(), "queued alias hit new script")
+	alias.call()
+	other.call()
+	_check(a.get("hits") == 0, "saved alias hit new script")
+
+	var keep: Callable = a.call("closure", timer, 0)
+	timer.timeout.disconnect(keep)
+	_check(a.call("closure_alive") == true, "external Callable lost closure")
+	keep.call()
+	_check(a.get("hits") == 1, "external Callable failed after disconnect")
+	keep = Callable()
+	await process_frame
+	await process_frame
+	_check(a.call("closure_alive") == false, "external Callable retained after release")
+
+	a.call("closure", timer, CONNECT_ONE_SHOT | CONNECT_DEFERRED)
+	_check(a.call("closure_alive") == true, "live signal lost closure")
+	timer.timeout.emit()
+	_check(a.call("closure_alive") == true, "deferred one-shot lost closure")
+	await process_frame
+	await process_frame
+	_check(a.get("hits") == 2 and a.call("closure_alive") == false, "one-shot delivery or release")
+	var source := Timer.new()
+	a.call("watch_bound", source)
+	_check(a.call("closure_alive") == true, "bound callback collected early")
+	source.timeout.emit()
+	source.free()
+	await process_frame
+	await process_frame
+	_check(a.get("hits") == 5 and a.call("closure_alive") == false, "bound callback or freed source")
+	var samples := []
+	for i in 3:
+		var kb = a.call("churn", timer, 1000)
+		_check(kb is float and _stats().callback_connections == 0, "closure churn %d" % i)
+		samples.append(kb)
+	print("CALLBACK_GC_KIB ", samples)
+	timer.free()
 
 
 func _lifecycle() -> void:

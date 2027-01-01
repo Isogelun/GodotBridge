@@ -125,6 +125,7 @@ private:
     godot::String source_code_;
     mutable godot::String load_error_;
     Declarations declarations_;
+    godot::Ref<godot::Script> base_script_;
     mutable Module *module_ = nullptr; /* 运行时模块，可能已释放 */
     bool valid_ = false;
     mutable std::vector<ScriptInstanceBase *> instances_;
@@ -345,7 +346,8 @@ void register_script_class()
     static ::godot::Ref<::godot::Script> ScriptClass##_create(::gb::core::LanguageRuntime *runtime,                     \
                                                              const ::godot::String &path)                               \
     {                                                                                                                  \
-        ::godot::Ref<ScriptClass> script = memnew(ScriptClass);                                                        \
+        ::godot::Ref<ScriptClass> script;                                                                              \
+        script.instantiate();                                                                                          \
         script->bind_language(runtime, &ScriptClass##_slot(), path);                                                   \
         return script;                                                                                                 \
     }                                                                                                                  \
